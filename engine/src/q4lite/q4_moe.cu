@@ -44,7 +44,6 @@ namespace dk = strata::ling32::gpu::dev;
 #else
 #define Q4_LDCG(p) __ldcg(p)
 #endif
-constexpr unsigned kFull = 0xFFFFFFFFu;
 #ifndef Q4_RB
 #define Q4_RB 2
 #endif
@@ -80,7 +79,7 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
@@ -586,7 +585,7 @@ __device__ __forceinline__ int scan256_excl(int val, int* wsum, int& total_out) 
     int inc = val;
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
-        const int n = __shfl_up_sync(kFull, inc, d);
+        const int n = __shfl_up_sync(0xffffffffu, inc, d);
         if (lane >= d) inc += n;
     }
     if (lane == 31) wsum[warp] = inc;
@@ -595,7 +594,7 @@ __device__ __forceinline__ int scan256_excl(int val, int* wsum, int& total_out) 
         int w = (lane < 8) ? wsum[lane] : 0;
 #pragma unroll
         for (int d = 1; d < 8; d <<= 1) {
-            const int n = __shfl_up_sync(kFull, w, d);
+            const int n = __shfl_up_sync(0xffffffffu, w, d);
             if (lane >= d) w += n;
         }
         if (lane < 8) wsum[lane] = w;
@@ -882,7 +881,7 @@ __global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, 
     const float2 v = *reinterpret_cast<const float2*>(x + gi * 64 + lane * 2);
     float am = fmaxf(fabsf(v.x), fabsf(v.y));
 #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
     float sc, isc;
     dk::group_pow2(am, sc, isc);
     uint2 hi, mid, lo;
@@ -1715,7 +1714,7 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
     for (int r = 0; r < R; ++r) {
         float v = acc[r];
 #pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+        for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
         if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
     }
 }

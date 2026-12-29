@@ -4,9 +4,14 @@
 #endif
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 // HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells):
-// CUDA builds and non-gfx906 HIP builds (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
-#if !defined(STRATA_HIP_GFX906)
+// CUDA builds and non-gfx906 HIP builds keep it on as before.  On the gfx906;gfx1100 fatbin (STRATA_HIP_GFX906 +
+// STRATA_WMMA_GFX11) it is compiled so an explicit STRATA_GFX11_FATBIN_OPT_IN=1 can select the helper thread on
+// gfx1100 only; otherwise the old direct cudaGraphLaunch path is kept on gfx906 and on gfx1100.
+#if !defined(STRATA_HIP_GFX906) || defined(STRATA_WMMA_GFX11)
 #define STRATA_VERIFY_HGL 1
+#endif
+#if defined(STRATA_HIP_GFX906) && defined(STRATA_WMMA_GFX11)
+#define STRATA_VERIFY_FATBIN_GUARD 1
 #endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -17,6 +22,8 @@
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/sh_stream_default.hpp"
+#include "strata/core/gfx11_decode_guards.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -305,6 +312,24 @@ inline bool g_sh_q8_reuse() {
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
+
+#if defined(STRATA_VERIFY_FATBIN_GUARD)
+// STRATA_GFX11_FATBIN_OPT_IN=1 (independent opt-in; architecture defaults never set it) enables the verify-window
+// HostGraphLaunch helper thread only on a gfx1100 device in the gfx906;gfx1100 fatbin.  Absent/empty/other values,
+// gfx906 and CUDA keep the direct cudaGraphLaunch path, and the flag is checked before any HIP runtime query.
+inline bool verify_fatbin_async_launch_on(int device) {
+    const char* const value = std::getenv(strata::core::kGfx11FatbinOptInEnv);
+    return strata::core::gfx11_fatbin_verify_async_on_device(value, device, [](int d) {
+        strata::core::Gfx11FatbinDeviceInfo info{};
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) { (void) cudaGetLastError(); return info; }
+        std::snprintf(info.gcn_arch, sizeof info.gcn_arch, "%s", prop.gcnArchName);
+        info.ok = true;
+        return info;
+    });
+}
+#endif
+
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
 // both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
@@ -604,14 +629,7 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 // Qwen IQ3_S: decode -6.4% with it, ids identical), so there the table leaves it out and this default (off on HIP) applies.
 // Read on first use, after that table ran.
 bool sh_stream_on() {
-    static const bool on = [] {
-        if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
-#if defined(STRATA_USE_HIP)
-        return false;
-#else
-        return true;
-#endif
-    }();
+    static const bool on = [] { return strata::core::sh_stream_env_on(std::getenv("STRATA_SH_STREAM")); }();
     return on;
 }
 
@@ -1536,7 +1554,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_req_.erase(std::unique(tap_req_.begin(), tap_req_.end()), tap_req_.end());
             if (lb_ == 0 && !tap_req_.empty()) tap_split_path = tap_path;
             if (lb_ == 0 && tap_req_.empty())
-                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%d\n", g.n_layers - 2);
+                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%d\n", (int) (g.n_layers - 2));
         } else if (tap_path != nullptr && lb_ == 0) {
             std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: the drafter owns this layer split's taps\n");
         }
@@ -5690,14 +5708,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         else if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrWideT];
+            // One form for both matrices: the BF16 rows when the window's arena holds them, else the GGUF's Q8_0
+            // copies.  A --layer-range window loads only its own layers, so a hc_* tensor of another layer can have no
+            // data while its hc_q8 is there.  The kernel refuses a pair it cannot read with "invalid arguments for
+            // token t", naming no matrix, so a matrix with neither form is named here.
+            const uint16_t* const hd_w = (const uint16_t*) hd->data, *const hu_w = (const uint16_t*) hu->data;
+            const bool bf16 = hd_w != nullptr && hu_w != nullptr;
+            const uint8_t* const hd_q8 = bf16 ? nullptr : (const uint8_t*) hd->hc_q8;
+            const uint8_t* const hu_q8 = bf16 ? nullptr : (const uint8_t*) hu->hc_q8;
+            if (!bf16 && hd_q8 == nullptr) { err = "verify head: output_hc_down has neither BF16 rows nor a Q8_0 copy"; return false; }
+            if (!bf16 && hu_q8 == nullptr) { err = "verify head: output_hc_up has neither BF16 rows nor a Q8_0 copy"; return false; }
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
                 a.w_norm = (const float*) hn->data;
-                a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data;
+                a.w_down = bf16 ? hd_w : nullptr;
+                a.w_up = bf16 ? hu_w : nullptr;
+                a.q8_down = hd_q8;
+                a.q8_up = hu_q8;
                 a.w_inject = nullptr;
+                a.q8_inject = nullptr;
                 a.eps = EPS;
                 a.lo = lo_ + t * g.hc_lr;
                 a.rs = rs_ + t * HC;
@@ -6833,10 +6864,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata_store_fence();
         ms_host += ms_since(tp);
     }
-    static const bool probe_on = env_on("STRATA_LAUNCH_PROBE");
+    static const bool probe_on = strata::core::gfx11_launch_probe_env_on(std::getenv("STRATA_LAUNCH_PROBE"));
     static std::atomic<int> probe_count{0};
-    const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
-    const bool probe_this = probe_idx >= 0 && probe_idx < 12;
+    // As in , the first-doorbell log selection follows STRATA_LAUNCH_PROBE even on direct launch;
+    // gfx11_fatbin_launch_probe_allowed gates only the extra query, launch-timing logs and helper thread.
+    const strata::core::LaunchProbeWindow probe_win =
+        strata::core::launch_probe_window(probe_on, pre, probe_count);
+    const int probe_idx = probe_win.index;
     Clock::time_point probe_t0 = Clock::now();
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
@@ -6851,16 +6885,38 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
+#if defined(STRATA_VERIFY_FATBIN_GUARD)
+        const bool fatbin_async = verify_fatbin_async_launch_on(device_);
+        const bool use_hgl = fatbin_async;
+        const bool threaded_launch = fatbin_async;
+#else
+        const bool use_hgl = true;
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
         }();
+#endif
+#if defined(STRATA_VERIFY_FATBIN_GUARD)
+        const bool probe_allowed = strata::core::gfx11_fatbin_launch_probe_allowed(probe_on, pre, true, use_hgl);
+#else
+        const bool probe_allowed = strata::core::gfx11_fatbin_launch_probe_allowed(probe_on, pre, false, true);
+#endif
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
         // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
         std::atomic<bool> probe_done{false};
         std::thread probe_th;
-        if (probe_this) {
+        struct ProbeJoin {
+            std::atomic<bool>* done;
+            std::thread* th;
+            ~ProbeJoin() {
+                if (th->joinable()) {
+                    done->store(true, std::memory_order_release);
+                    th->join();
+                }
+            }
+        } probe_join{&probe_done, &probe_th};
+        if (probe_win.diagnostic_allowed(probe_allowed)) {
             probe_t0 = Clock::now();
             size_t fm = 0, tm = 0;
             (void) cudaMemGetInfo(&fm, &tm);
@@ -6891,10 +6947,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         bp_state_.select_solo(has_active_tree(), ar_off_, sel_long_, T);
-        launch_o.emplace(run_exec, cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
-        if (probe_this) {
+        cudaError_t le;
+        if (use_hgl) {
+            launch_o.emplace(run_exec, cs_, device_, threaded_launch,
+                             [this] { (void) release_gpu_waits(5000); });
+            le = launch_o->status();
+        } else {
+            le = cudaGraphLaunch(run_exec, cs_);
+        }
+        if (probe_win.diagnostic_allowed(probe_allowed)) {
             probe_done.store(true, std::memory_order_release);
             probe_th.join();
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: launch call %s in %.2f ms; the GPU had rung %u layer(s) and the host served %u at the return\n",
@@ -6920,7 +6981,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         graph_launched = true;
         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(STRATA_VERIFY_HGL)
-        (void) launch_o->query();
+        if (launch_o) (void) launch_o->query(); else (void) cudaStreamQuery(cs_);
 #else
         (void) cudaStreamQuery(cs_);
 #endif
@@ -7079,7 +7140,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
             continue;
         }
-        if (probe_this && k == 0)
+        if (probe_win.first_doorbell_log(k))
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: the first doorbell (layer %lld) seen %.2f ms after the launch began\n", probe_idx, T,
                          (long long) l, ms_since(probe_t0));
         if (g_trace) trace_ev("RANG", k, l, (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());

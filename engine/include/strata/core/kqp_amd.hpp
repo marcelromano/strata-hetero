@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "strata/core/gfx11_wmma_exact_select.hpp"
+
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #include <cuda_runtime.h>
 #endif
@@ -287,7 +289,10 @@ inline int kqp_amd_win_cap() {
 
 // 0-ULP bit-exact RDNA4/RDNA3.5 INT8 WMMA dense/shared/HC kernels (Q8_0, Q4_K, Q5_K, IQ4_XS; T=4..128).
 // Enabled in both exact and fast modes under STRATA_KQP_R9700 / STRATA_KQP_STRIX.
+// STRATA_GFX11_WMMA_EXACT=1 opts in on gfx1100 only (default OFF; selector refuses
+// gfx906/CUDA and issues no HIP runtime query when OFF).
 inline bool kqp_amd_wmma_dense() {
+    if (strata::core::gfx11_wmma_exact_active()) return true;
     if (!kqp_amd_active()) return false;
     static const bool on = kqp_amd_env_flag("STRATA_KQP_AMD_WMMA_DENSE", true);
     return on;
@@ -295,7 +300,9 @@ inline bool kqp_amd_wmma_dense() {
 
 // 0-ULP bit-exact RDNA4/RDNA3.5 INT8 WMMA grouped MoE kernels (IQ4_XS, Q4_K, Q3_K, Q2_K, Q2_0; hot buckets).
 // Opt-in via STRATA_KQP_AMD_WMMA_MOE=1 (LNT=8 + R97_SUB8 beats first-gen WMMA on R9700).
+// STRATA_GFX11_WMMA_EXACT=1 opts in on gfx1100 only (default OFF).
 inline bool kqp_amd_wmma_moe() {
+    if (strata::core::gfx11_wmma_exact_active()) return true;
     if (!kqp_amd_active()) return false;
     static const bool on = kqp_amd_env_flag("STRATA_KQP_AMD_WMMA_MOE", false);
     return on;

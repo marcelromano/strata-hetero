@@ -530,6 +530,18 @@ bool load(const std::string& path, Model& m, std::string& err) {
             CK(cudaMemcpy(d, src, nb, cudaMemcpyHostToDevice));
             w.d = d;
             m.t[ti.name] = w;
+            // the fused gate_up ([gate rows | up rows] per expert) reads as the two separate tensors: same
+            // payload, up offset by one expert's half block (its n_ff gate rows)
+            const std::string gate_up = "ffn_gate_up_exps.weight";
+            if (ti.name.size() > gate_up.size() &&
+                ti.name.compare(ti.name.size() - gate_up.size(), gate_up.size(), gate_up) == 0) {
+                const std::string b = ti.name.substr(0, ti.name.size() - gate_up.size());
+                Tensor gate = w, up = w;
+                gate.shape[1] = up.shape[1] = w.shape[1] / 2;
+                up.d = w.d + w.row_bytes * (size_t) gate.shape[1];
+                m.t[b + "ffn_gate_exps.weight"] = gate;
+                m.t[b + "ffn_up_exps.weight"] = up;
+            }
             bytes += nb;
         }
     }

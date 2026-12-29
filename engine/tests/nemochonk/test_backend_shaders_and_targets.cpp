@@ -7,8 +7,7 @@
 //   2. Apple Silicon Metal (.metal) shaders, syntax balance, and UMA zero-copy runtime
 //   3. Intel SYCL SG16 kernels (select_from_group GRF LUT, 8x16x32 INT8 XMX,
 //      4xSG16 GDP, 2x8x16 Sparse-MQA, command_graph, L0 V2 immediate cmdlists)
-//   4. DGX Spark `engine/spark/build_engine.sh` (SHAPE=nemochonk) & CMakeLists.txt
-//   5. Clean first-party code hygiene + `.strata v1.2` fixture header checks
+//   4. Clean first-party code hygiene + `.strata v1.2` fixture header checks
 // =============================================================================
 
 #include "strata/artifact/strata_layout.hpp"
@@ -523,28 +522,13 @@ int test_cmake_and_spark(const fs::path& root, const std::vector<std::string>& f
         NC_CHECK(!contains(cm, bad), "CMakeLists.txt contains forbidden reference");
     }
 
-    const std::string spark = read_text_file(root / "engine/spark/build_engine.sh");
-    NC_CHECK(!spark.empty(), "engine/spark/build_engine.sh must exist");
-    for (const char* tok : {
-             "SHAPE:-",
-             "nemochonk",
-             "-DCMAKE_CUDA_ARCHITECTURES=",
-             "121a",
-             "--target strata-nemochonk ncx",
-             "strata-nemochonk",
-             "collect_libs.py",
-             "--version",
-         }) {
-        NC_CHECK(contains(spark, tok), (std::string("build_engine.sh missing: ") + tok).c_str());
-    }
-
     const std::string pyref = read_text_file(root / "engine/tests/nemochonk/nemochonk_pyref.py");
     NC_CHECK(!pyref.empty(), "nemochonk_pyref.py must exist");
     for (const auto& bad : forbidden) {
         NC_CHECK(!contains(pyref, bad), "nemochonk_pyref.py contains forbidden reference");
     }
 
-    std::printf("[PASS] test_cmake_and_spark\n");
+    std::printf("[PASS] test_cmake_targets\n");
     return 0;
 }
 

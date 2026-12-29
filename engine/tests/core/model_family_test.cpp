@@ -13,6 +13,7 @@
 
 #include "strata/core/family_layout.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -348,6 +349,20 @@ int main(int argc, char** argv) {
         });
         check(e.find("blk.0.hc_attn_norm.weight") != std::string::npos && e.find("not in the") != std::string::npos,
               "a tensor the qwen35moe table does not name is refused");
+        // the fused expert form (llama.cpp's qwen35moe layout): one ffn_gate_up_exps for the two halves
+        e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
+            const std::string gate = "ffn_gate_exps.weight", up = "ffn_up_exps.weight";
+            for (auto it = ts.begin(); it != ts.end(); ++it) {
+                const std::string& n = it->name;
+                if (n.size() <= gate.size() || n.compare(n.size() - gate.size(), gate.size(), gate) != 0) continue;
+                const std::string b = n.substr(0, n.size() - gate.size());
+                it->name = b + "ffn_gate_up_exps.weight";
+                it->shape[1] *= 2;
+                ts.erase(std::find_if(ts.begin(), ts.end(), [&](const Tensor& t) { return t.name == b + up; }));
+                break;
+            }
+        });
+        check(e.empty(), "a fused ffn_gate_up_exps stands in for gate + up" + (e.empty() ? std::string() : ": " + e));
         e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
             for (auto it = ts.begin(); it != ts.end(); ++it)
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }

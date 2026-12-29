@@ -26,6 +26,7 @@
 // ---- runtime: types and constants ------------------------------------------------------------------------
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
+#define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
@@ -75,6 +76,19 @@
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
 #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
+// gfx906 is a discrete card: HIP reports it as not integrated, so the unified-memory paths of q4_tier.cu and
+// q4_halo.hpp stay off (the same answer the RDNA shim gives on a discrete RDNA card).
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+// The rest of the attributes the CUDA sources ask for in code that is compiled on HIP too (the  build found
+// qsa_select.cu's Strix Halo switch first).  Every one has a hipDeviceAttribute_ counterpart; the values only
+// steer size/occupancy heuristics, and on a card where HIP reports 0 or refuses the query the call sites keep
+// their fallback (they test the return of cudaDeviceGetAttribute, or read a 0-initialised variable).
+#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrReservedSharedMemoryPerBlock hipDeviceAttributeReservedSharedMemPerBlock
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+#define cudaDevAttrMaxPersistingL2CacheSize hipDeviceAttributeMaxPersistingL2CacheSize
+#define cudaDevAttrMaxAccessPolicyWindowSize hipDeviceAttributeMaxAccessPolicyWindowSize
 
 // ---- runtime: functions ----------------------------------------------------------------------------------
 #define cudaGetErrorString hipGetErrorString
@@ -95,6 +109,8 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 }
 #define cudaDeviceGetAttribute strata_device_get_attribute
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
@@ -112,6 +128,10 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
+#define cudaMemset2DAsync hipMemset2DAsync
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 // Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
 // results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
 // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
@@ -243,8 +263,10 @@ static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
 
 // __dp4a(a, b, c): signed 8-bit dot product plus accumulator; gfx906 has v_dot4_i32_i8.
 static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
-#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
+#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
+#elif defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
     const int8_t* va = reinterpret_cast<const int8_t*>(&a);
     const int8_t* vb = reinterpret_cast<const int8_t*>(&b);

@@ -79,6 +79,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
     std::vector<std::pair<std::string, std::string>> t;
+    if (is_hip_build()) return t;   // NVIDIA per-architecture tables must not fire on HIP/AMD (gfx906 reports CC 9.0 = sm_90 Hopper)
     constexpr uint64_t kVheadMinVramBytes = 22ull << 30;
     const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
     if (ac == NvArchClass::AmpereDc) {

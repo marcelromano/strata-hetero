@@ -284,6 +284,11 @@ private:
 void ple_prefetch_enable(bool on);
 bool ple_prefetch_enabled();
 
+// Whether a sample (up to 64) of the rows `rows[0..n)` of the mapped table at `data` is mapped in this process (the
+// present bit of /proc/self/pagemap).  False when a sampled page is not, when pagemap cannot be read, or off Linux.
+// mincore() is not used: on a file the caller may not write it reports every page resident.
+bool ple_rows_mapped(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n);
+
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
 // P2.S4 asks for `madvise(MADV_RANDOM)` on the mapping, and on Linux that is exactly right: a token gathers
 // 16 rows scattered over 28.8 GB, so read-ahead is pure waste and would evict useful pages.

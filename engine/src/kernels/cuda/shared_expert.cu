@@ -1945,6 +1945,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                !((pair
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                   || ((strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec()) && n_tok <= 16)
+#endif
+#if STRATA_GFX11_WMMA_EXACT_COMPILED
                   || (strata::core::kqp_amd_wmma_dense() && n_tok >= 4 && n_tok <= 128)
 #endif
                  ) && nw.gate_type == nw.up_type &&

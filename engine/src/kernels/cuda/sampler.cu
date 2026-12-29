@@ -1529,9 +1529,13 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
                                                                                     n_tokens, dtok, qbuf, n_q, out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        if constexpr (Augmented) return false;
-        std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        // a proposal can fail gracefully; the exact path must stop the engine
+        if constexpr (Augmented) {
+            return false;
+        } else {
+            std::fprintf(stderr, "sample_tokens_spec launch: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
     }
     if (stream == nullptr) {
         const cudaError_t sync = cudaDeviceSynchronize();

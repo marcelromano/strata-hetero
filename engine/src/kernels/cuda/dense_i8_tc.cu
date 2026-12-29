@@ -4563,7 +4563,9 @@ static bool launch_pair_exact_r97(int, const void*, const void*, const void*,
     return false;
 }
 
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
 #include "dense_wmma_exact_hip.cuh"
+#endif
 
 static bool launch(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                    int n_in, int n_out, int T, cudaStream_t s) {
@@ -7400,11 +7402,13 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 
 bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                 int n_in, int n_out, int T, void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_exact_hip(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;
     }
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
     return r97_dense::launch_exact_r97(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream));
 #else
@@ -7501,11 +7505,13 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 
 bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                      float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
     if (strata::core::kqp_amd_wmma_dense()) {
         if (r97_dense::launch_kqp_pair_exact_hip(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
             return true;
     }
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
     return r97_dense::launch_pair_exact_r97(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream));
 #else

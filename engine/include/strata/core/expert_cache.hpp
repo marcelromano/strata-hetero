@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "strata/core/expert_quota.hpp"
 #include "strata/core/vmm.hpp"
 
 namespace strata::core {
@@ -83,6 +84,8 @@ size_t device_free_bytes();
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };
 
+// 's quota planner is in expert_quota.hpp (it needs no device, so a CPU-only test checks it).
+
 class ExpertCache {
 public:
     ExpertCache() = default;
@@ -124,6 +127,10 @@ public:
     /// always.  CUDA only: a HIP build refuses it at open.  The slots past `slots()` after a shrink must hold no
     /// resident expert and no loan: the CALLER evicts them first (they become CPU misses).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
+    /// N4 (--hip-expert-vmm, opt-in, HIP only): the segmented arena runs over the HIP VmmRange
+    /// (strata/core/vmm.hpp) where the device reports VMM (ROCm 6+); gfx906, Metal and a device without
+    /// VMM keep the one block, and CUDA ignores it (its path is the default).  Set before opening.
+    static void set_hip_expert_vmm(bool enabled);
     /// STRATA_MMQ_DIRECT: `open_sized` leaves at least `g` bytes of room after each slot's blob (the prompt MMQ
     /// reads a little past a down matrix when it reads an expert in its slot).  Set before opening, like
     /// `set_segment_bytes`; `close` keeps it.  0 (the default): no guard.  The uniform `open` ignores it, and so does
@@ -152,6 +159,17 @@ public:
     int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
+
+    /// **N4: THE RELEASE / REACQUIRE CONTRACT ON THE CACHE, IN WHOLE SEGMENTS.**  `release` is
+    /// `shrink` to what the plan below chose; `reacquire` is `grow` back to `want`.  The plan comes from
+    /// `strata/core/vram_release.hpp` (the caller combines it with the K/V's share) so the arithmetic is
+    /// tested on CPU; these two are the device side, and mean what `shrink` and `grow` mean.
+    /// `release` keeps `floor_bytes` (never less, rounded UP to a segment: what the prompt path needs).
+    /// Returns the bytes left mapped; the plan's take must be a whole number of segments for it to be exact.
+    int64_t release_to(int64_t floor_bytes, std::string& err);
+    /// Maps segments again up to `want_bytes` (as `grow`).  The slots it adds are empty: the caller fills
+    /// them from the profile (the caller's own refill path, as after a `grow`).
+    bool reacquire(int64_t want_bytes, std::string& err);
 
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
@@ -197,6 +215,26 @@ public:
     bool per_layer_admission() const { return per_layer_; }
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
+    /// **: A QUOTA PER LAYER, FROM A MEASURED ROUTING PROFILE.**  `slots()` stays the whole arena - the
+    /// VRAM is the same - and only the carve-up changes: layer `l` may admit into `[lo_l, lo_l + quota[l])`,
+    /// with `lo_l` the running sum of the quotas before it.  An empty list (the default) is the even split
+    /// above, exactly as before.  Unlike the even split no slot is left as the last layer's remainder: the
+    /// quotas must cover the arena, which `set_layer_quotas` checks.
+    ///
+    /// The measurement the design rests on: with the shared counter, `--expert-cache 256` measured 2.97%,
+    /// and the routing's own score says 8 slots per layer is 21.4% and 64 is 70.4% - the layers do not want
+    /// the same number of slots.  The quota is therefore per layer, and a layer that routes little leaves
+    /// slots it would never fill to a layer that routes a lot (the fill loop skips a full layer's pairs and
+    /// goes on, generate.cpp " (dag08)").
+    ///
+    /// Set before the fill, like `set_per_layer_admission`.  False with `err` when a quota is negative, the
+    /// list's length is not the layer count, or the sum is not `slots()`.
+    bool set_layer_quotas(const std::vector<int64_t>& quota, std::string& err);
+    /// The quota of layer `l` (the even split when none was set).
+    int64_t layer_quota(int64_t layer) const;
+    /// The slots every layer's quota leaves unused so far - what a per-layer fill cannot place.  With no
+    /// quota set it is the even split's remainder, which only the last layer can take.
+    int64_t quota_spare() const;
 
     /// The device address of one slot, and its byte capacity inside the arena.
     uint8_t* device_slot(int32_t slot);
@@ -298,6 +336,8 @@ private:
     /// pre-existing path is untouched.
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
+    std::vector<int64_t> layer_lo_;     ///< [n_layers] -> : the first slot of each layer (empty: the even split)
+    std::vector<int64_t> layer_quota_;  ///< [n_layers] -> how many slots each layer owns under the quota
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)

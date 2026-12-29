@@ -273,8 +273,8 @@ class ServeParityTest(unittest.TestCase):
         # #11021: glimmer_main.cpp splits GEN/BGEN on whitespace and percent-decodes image=.
         from serve import glimmer_kind
         samples = [
-            (r"C:\Users\John Smith\AppData\Local\Temp\strata_muse_img_1.png",
-             r"C:\Users\John%20Smith\AppData\Local\Temp\strata_muse_img_1.png"),
+            (r"C:\fixtures\profile with spaces\AppData\Local\Temp\strata_muse_img_1.png",
+             r"C:\fixtures\profile%20with%20spaces\AppData\Local\Temp\strata_muse_img_1.png"),
             ("/tmp/my dir/100%20done.png", "/tmp/my%20dir/100%2520done.png"),
             ("/tmp/plain.png", "/tmp/plain.png"),
         ]

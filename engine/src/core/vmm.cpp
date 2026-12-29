@@ -96,6 +96,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
     base_ = (unsigned long long) p;
     h_.assign((size_t) n, 0);
+    reserved_ = n * a.gran;
     return true;
 }
 
@@ -106,6 +107,7 @@ void VmmRange::release() {
     a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
     base_ = 0;
     h_.clear();
+    reserved_ = 0;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -145,6 +147,18 @@ VmmChunk VmmRange::unmap(int64_t i) {
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
     if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
+    h_[(size_t) i] = 0;
+    return h;
+}
+
+VmmChunk VmmRange::unmap_chunk_bytes(int64_t i) {
+    if (!mapped(i)) return 0;
+    const uint64_t bytes = chunk_bytes(i);
+    const uint64_t g = vmm_granularity();
+    if (bytes == g) return unmap(i);   // the ordinary chunk: the same call as before
+    const Api& a = api();
+    const VmmChunk h = h_[(size_t) i];
+    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * g), (size_t) bytes) != CUDA_SUCCESS) return 0;
     h_[(size_t) i] = 0;
     return h;
 }
@@ -270,6 +284,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), (size_t) a.gran, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
+    reserved_ = n * a.gran;
     return true;
 }
 
@@ -280,6 +295,7 @@ void VmmRange::release() {
     (void) hipMemAddressFree((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * a.gran));
     base_ = 0;
     h_.clear();
+    reserved_ = 0;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -332,6 +348,18 @@ VmmChunk VmmRange::unmap(int64_t i) {
     h_[(size_t) i] = 0;
     return h;
 }
+
+VmmChunk VmmRange::unmap_chunk_bytes(int64_t i) {
+    if (!mapped(i)) return 0;
+    const uint64_t bytes = chunk_bytes(i);
+    const uint64_t g = vmm_granularity();
+    if (bytes == g) return unmap(i);   // the ordinary chunk: the same call as before
+    const Api& a = api();
+    const VmmChunk h = h_[(size_t) i];
+    if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * g), (size_t) bytes) != hipSuccess) { (void) hipGetLastError(); return 0; }
+    h_[(size_t) i] = 0;
+    return h;
+}
 }  // namespace strata::core
 #else
 
@@ -348,6 +376,7 @@ bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
+VmmChunk VmmRange::unmap_chunk_bytes(int64_t) { return 0; }
 }  // namespace strata::core
 
 #endif

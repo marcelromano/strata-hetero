@@ -6,6 +6,8 @@
 // rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS.
 #pragma once
 
+#include "strata/prefill/thin_gemm.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +15,14 @@
 #include <vector>
 
 namespace strata::prefill {
+
+/// One segment of an opt-in multi-product BF16 GEMM (bf16_multi): Y[T, N] = X[T, K] . W[N, K]^T.
+struct BF16Seg {
+    const uint16_t* W = nullptr;
+    float* Y = nullptr;
+    int64_t N = 0;
+    int64_t ldy = 0;
+};
 
 /// STRATA_F16_RANGE: count what the gfx103x FP16 route converts on this device - the BF16 weights to FP16 (slot 0)
 /// and the FP16 GEMM outputs widened to FP32 (slot 1): the largest |value| and how many were beyond 65504 or not
@@ -43,6 +53,10 @@ public:
               float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
+    /// Up to three BF16 products over the same X in one launch (STRATA_PF_THIN_GEMM=1 on CUDA sm_80+ only:
+    /// thin_kernel's N<=256, K%64==0 path).  Off, or any shape that does not fit, it is exactly the sequence
+    /// of bf16() calls, byte for byte.
+    void bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K);
 
     /// S (STRATA_HCD_EXACT): the HC down projection (N 320, K 10240) by the WMMA kernel that reproduces hipBLASLt's
     /// solution 1176 / 1177 bit for bit; false (nothing launched) unless hipBLASLt would take one of those for this

@@ -20,7 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && (!defined(STRATA_HIP_GFX906) || defined(STRATA_WMMA_GFX11))
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #endif
@@ -37,7 +37,7 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && (!defined(STRATA_HIP_GFX906) || defined(STRATA_WMMA_GFX11))
 namespace {
 
 struct Q81 {
@@ -54,6 +54,7 @@ constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
 
 __device__ __forceinline__ float wsum32(float v) {
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
 #define STRATA_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
     v += STRATA_DPP6(v, 0x161);
     v += STRATA_DPP6(v, 0x162);
@@ -62,6 +63,9 @@ __device__ __forceinline__ float wsum32(float v) {
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
 #undef STRATA_DPP6
     return v;
+#else
+    (void) v; __builtin_trap();
+#endif
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
@@ -330,8 +334,12 @@ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __rest
         v4i b0 = {s_x[r16][0], s_x[r16][1], s_x[r16][2], s_x[r16][3]};
         v4i b1 = {s_x[r16][4], s_x[r16][5], s_x[r16][6], s_x[r16][7]};
         v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
         ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci, false);
         ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci, false);
+#else
+        (void) a0; (void) a1; (void) b0; (void) b1; __builtin_trap();
+#endif
         // Output layout on Wave32 WMMA: lane (half, col=r16) holds rows (2*k + half) for k=0..7 at column r16!
         // Fetch wd for row (row0 + 2*k + half) via lane shuffle from lane (2*k + half)
         const float xd = s_xd[r16];
@@ -432,7 +440,11 @@ bool rdna_q6k_enabled() {
         return -1;
     }();
     if (env == 0) return false;
+#if defined(STRATA_HIP_GFX906)
+    if (env == 1) return arch_is_rdna3_or_4();
+#else
     if (env == 1) return true;
+#endif
     if (env == 2) return arch_is_rdna3_or_4();
     if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_RDNA_MMVQ", false)) return true;
     return strata::core::rdna23_active() && !strata::core::rdna23_exact();

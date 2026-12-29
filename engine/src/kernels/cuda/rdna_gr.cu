@@ -25,7 +25,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 void rdna_gr_init();
 void rdna_gr_mark_bad(int dev);
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && (!defined(STRATA_HIP_GFX906) || defined(STRATA_WMMA_GFX11))
 namespace {
 
 constexpr int N = (int) (strata::core::kCompiledGeometry.n_embd >= 512 ? strata::core::kCompiledGeometry.n_embd : 2560);
@@ -78,19 +78,27 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
 
 __device__ __forceinline__ float wsum(float v) {
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
     v += STRATA_GR_DPP(v, 0xB1);
     v += STRATA_GR_DPP(v, 0x4E);
     v += STRATA_GR_DPP(v, 0x141);
     v += STRATA_GR_DPP(v, 0x140);
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
     return v;
+#else
+    (void) v; __builtin_trap();
+#endif
 }
 
 __device__ __forceinline__ float max8(float v) {
+#if (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)) || defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
     v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
     return v;
+#else
+    (void) v; __builtin_trap();
+#endif
 }
 
 __device__ __forceinline__ void quant4(float4 x, uint32_t* q, float* d, bool first) {
@@ -584,7 +592,18 @@ bool rdna_gr_enabled() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return env == 1;
     if (g_gr_off[dev]) return false;
+#if defined(STRATA_HIP_GFX906)
+    if (env == 1) {
+        static int aok[64] = {};
+        if (aok[dev] == 0) {
+            cudaDeviceProp p{};
+            aok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        }
+        return aok[dev] == 2;
+    }
+#else
     if (env == 1) return true;
+#endif
     static int arch_ok[64] = {};
     if (arch_ok[dev] == 0) {
         cudaDeviceProp p{};

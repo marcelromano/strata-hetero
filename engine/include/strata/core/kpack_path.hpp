@@ -1,7 +1,7 @@
 #pragma once
 // #5060: an AMD engine package built against a ROCm whose rocBLAS / hipBLASLt keep their device code in kpack archives (<rocm>/.kpack,
 // ROCm 10.x; TheRock's 7.10 wheels, which the release packages use, embed it instead) carries the archives of its architectures in
-// <package>/kpack (packaging/build_hip_linux.sh).  The copied libraries look for them at ../.kpack from their own folder, which is
+// <package>/kpack (the GPU package build).  The copied libraries look for them at ../.kpack from their own folder, which is
 // outside the package, so the engine and the GPU picture reader point the kpack loader at the package's copies before HIP starts.
 //
 // The loader reads ROCM_KPACK_PATH when its cache is made (on the first kernel it needs, after main() has begun) as a ':'-separated

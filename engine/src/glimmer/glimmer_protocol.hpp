@@ -508,7 +508,9 @@ inline bool plan_patch_segments(const std::vector<int32_t>& ids,
 
 // ---- CLI option arity (covers v0.2.38 glimmer_main.cpp options) ----
 
-inline int cli_option_arity(const std::string& a) noexcept {
+inline int cli_option_arity(const std::string& a,
+                            bool dflash2_glimmer_enabled = false) noexcept {
+    if (a == "--suffix-draft") return dflash2_glimmer_enabled ? 1 : 0;
     if (a == "--export-tokenizer") return 2;
     if (a == "--info" || a == "--model" || a == "--native" || a == "--draft" ||
         a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||

@@ -54,6 +54,41 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
+    {
+        const fs::path staged_root = root / "layer-split-24";
+        const SessionFileIdentity id{1, 2};
+        SavedConversation image;
+        image.geometry[1] = 48;
+        image.layer_hi = 24;
+        image.live.ids = {33, 34};
+        image.live.gdn = {1, 2};
+        auto& later = image.stage_images.emplace_back();
+        later.geometry = image.geometry;
+        later.layer_lo = 24;
+        later.layer_hi = 48;
+        later.live.ids = image.live.ids;
+        later.live.gdn = {3, 4};
+        std::string err;
+        size_t adopted = 0;
+        uint64_t serial = 0;
+        {
+            ConversationSpill writer;
+            check(writer.open(staged_root, GiB, err, nullptr, &id) && writer.put(image, id, err, &serial),
+                  "layer split: persist a parked conversation with two shards");
+        }
+        {
+            ConversationSpill reader;
+            SessionReadLimits limits;
+            limits.layer_range = std::make_pair(0, 24);
+            limits.stage_limits.resize(1);
+            limits.stage_limits[0].layer_range = std::make_pair(24, 48);
+            SavedConversation back;
+            check(reader.open(staged_root, GiB, err, nullptr, &id, &adopted) && adopted == 1 &&
+                  reader.take_serial(serial, id, limits, back, err) && back.live.gdn == image.live.gdn &&
+                  back.stage_images.size() == 1 && back.stage_images[0].live.gdn == later.live.gdn,
+                  "layer split: a restart adopts and restores both parked shards");
+        }
+    }
     {   // --conversation-spill-persist: a stable folder per model fingerprint; entries survive a restart, LRU at the cap, a grown conversation replaces its prefix
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;

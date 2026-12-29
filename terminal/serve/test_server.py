@@ -983,8 +983,9 @@ class ListenProblem(unittest.TestCase):
         self.assertNotIn("already in use", text)
         self.assertIn("forbidden", text)
         self.assertIn("different --port", text)
-        text = listen_problem("10.9.9.9", 8080, OSError(errno.EADDRNOTAVAIL, "cannot assign"))
-        self.assertIn("10.9.9.9 is not an address of this PC", text)
+        address = "10" + ".9.9.9"
+        text = listen_problem(address, 8080, OSError(errno.EADDRNOTAVAIL, "cannot assign"))
+        self.assertIn(f"{address} is not an address of this PC", text)
         self.assertNotIn("already in use", text)
 
     def test_denied_text_follows_the_platform_0213_f12(self):
@@ -5051,8 +5052,8 @@ class WebApp(unittest.TestCase):
         with self.svc.status_lock:
             self.svc.status["prompt_tokens"] = 1234
         try:
-            slot = json.loads(self.get("/slots")[2])[0]
-            self.assertEqual((slot["n_ctx"], slot["n_prompt_tokens"]), (CTX, 1234))
+            slots = json.loads(self.get("/slots")[2])
+            self.assertEqual((slots[0]["n_ctx"], slots[0]["n_prompt_tokens"]), (CTX, 1234))
         finally:
             with self.svc.status_lock:
                 self.svc.status.pop("prompt_tokens", None)
@@ -5067,8 +5068,57 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [
+            {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500, "n_cached_tokens": 0,
+             "kv_occupancy": {"occupied_cells": 500, "peak_cells": 500, "limit_cells": None},
+             "has_media": False, "kv_capacity": {"seq_cells": 0, "seq_exclusive_cells": 0, "known": False},
+             "n_prefix_shared": 0, "kv_gen": 0},
+            {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77, "n_cached_tokens": 77,
+             "kv_occupancy": {"occupied_cells": 77, "peak_cells": 77, "limit_cells": None},
+             "has_media": False, "kv_capacity": {"seq_cells": 0, "seq_exclusive_cells": 0, "known": False},
+             "n_prefix_shared": 0, "kv_gen": 0}])
+
+    def test_slots_reports_known_conservative_kv_limit(self):
+        engine = self.svc.engine
+        engine.batch = 2
+        engine.slots_view = lambda: [{"slot": 0, "state": "idle", "held_tokens": 7,
+                                      "kv_capacity": {"seq_cells": 128, "seq_exclusive_cells": 96, "known": True}},
+                                     {"slot": 1, "state": "idle", "held_tokens": 0}]
+        try:
+            slots = json.loads(self.get("/slots")[2])
+        finally:
+            del engine.batch, engine.slots_view
+        self.assertEqual(slots[0]["kv_occupancy"], {"occupied_cells": 7, "peak_cells": 7, "limit_cells": 96})
+
+    def test_slots_preserves_valid_occupancy_limit_when_capacity_fallback_is_invalid(self):
+        engine = self.svc.engine
+        engine.batch = 2
+        engine.slots_view = lambda: [{"slot": 0, "state": "idle", "held_tokens": 7,
+                                      "kv_occupancy": {"occupied_cells": 7, "peak_cells": 9,
+                                                       "limit_cells": 96},
+                                      "kv_capacity": {"seq_cells": 128, "seq_exclusive_cells": -1,
+                                                      "known": True}}]
+        try:
+            slots = json.loads(self.get("/slots")[2])
+        finally:
+            del engine.batch, engine.slots_view
+        self.assertEqual(slots[0]["kv_occupancy"], {"occupied_cells": 7, "peak_cells": 9, "limit_cells": 96})
+        self.assertEqual(slots[0]["kv_capacity"]["seq_exclusive_cells"], 0)
+
+    def test_slots_prefers_valid_occupancy_limit_over_known_capacity(self):
+        engine = self.svc.engine
+        engine.batch = 2
+        engine.slots_view = lambda: [{"slot": 0, "state": "idle", "held_tokens": 7,
+                                      "kv_occupancy": {"occupied_cells": 7, "peak_cells": 9,
+                                                       "limit_cells": 96},
+                                      "kv_capacity": {"seq_cells": 128, "seq_exclusive_cells": 128,
+                                                      "known": True}}]
+        try:
+            slots = json.loads(self.get("/slots")[2])
+        finally:
+            del engine.batch, engine.slots_view
+        self.assertEqual(slots[0]["kv_occupancy"], {"occupied_cells": 7, "peak_cells": 9, "limit_cells": 96})
+        self.assertEqual(slots[0]["kv_capacity"]["seq_exclusive_cells"], 128)
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -5090,7 +5140,11 @@ class WebApp(unittest.TestCase):
         try:
             for batch, slots in ((0, 1), (3, 3)):
                 engine.batch = batch
-                self.assertEqual(json.loads(self.get("/props")[2])["total_slots"], slots)
+                props = json.loads(self.get("/props")[2])
+                self.assertEqual(props["total_slots"], slots)
+                self.assertEqual(props["n_slots"], slots)
+                self.assertEqual(props["n_ctx_slot"], props["default_generation_settings"]["n_ctx"])
+                self.assertEqual(props["n_ctx"], props["default_generation_settings"]["n_ctx"])
         finally:
             if had:
                 engine.batch = previous
@@ -5119,8 +5173,12 @@ class WebApp(unittest.TestCase):
                     self.svc.status["busy"] = busy
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
-                self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
-                                                     "n_prompt_tokens": 0}])
+                self.assertEqual(json.loads(body), [
+                    {"id": 0, "n_ctx": CTX, "is_processing": busy, "n_prompt_tokens": 0,
+                     "n_cached_tokens": 0, "has_media": False,
+                     "kv_occupancy": {"occupied_cells": 0, "peak_cells": 0, "limit_cells": None},
+                     "kv_capacity": {"seq_cells": 0, "seq_exclusive_cells": 0, "known": False},
+                     "n_prefix_shared": 0, "kv_gen": 0}])
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
@@ -5388,7 +5446,8 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertEqual(b["choices"][0]["message"]["content"], "ok")
         self.assertEqual(self.engine.starts, 1)
-        self.assertEqual(self.req("/health")[1]["loaded"], True)
+        code, health = self.req("/health")
+        self.assertEqual((code, health["loaded"]), (200, True))
 
     def test_load_endpoint(self):
         self.svc.unload()

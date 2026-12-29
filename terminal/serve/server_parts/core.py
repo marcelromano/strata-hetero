@@ -37,6 +37,17 @@ class Detokenizer:
         delta, self.sent = text[self.sent:], len(text)
         return delta
 
+    def flush(self) -> str:
+        """The text of the bytes still held at the end of the reply: an incomplete character there is not
+        silently dropped, it reads as U+FFFD, as a whole decode with errors="replace" makes it (the fork's
+        pending SSE tokens, 44948abbd: the last chunk carries them instead of losing them).  A complete
+        reply has nothing held, so this returns "" and changes nothing."""
+        if self.inc is not None:
+            return self.inc.decode(b"", final=True)
+        text = self.tok.decode(self.ids)
+        delta, self.sent = text[self.sent:], len(text)
+        return delta
+
 
 OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
 
@@ -94,6 +105,18 @@ def token_limit(value, name: str):
             or value < -1:
         raise ValueError(f"{name} must be a whole number, 1 or more, or -1 or 0 for no cap")
     return int(value)
+
+
+def token_ids_prompt(value, vocab: int = 0) -> list[int] | None:
+    """Validate a caller-tokenized prompt; non-lists remain text prompts."""
+    if not isinstance(value, list):
+        return None
+    if not value:
+        raise ValueError("prompt token ids must not be empty")
+    for token in value:
+        if type(token) is not int or token < 0 or (vocab and token >= vocab):
+            raise ValueError("prompt token ids must be non-negative integer token ids within the vocabulary")
+    return list(value)
 
 
 def stop_strings(req: dict) -> list[str]:
@@ -182,7 +205,10 @@ def slot_filename_problem(name) -> str | None:
 
 def slot_save_dir(value, base: str | None = None) -> str:
     """The slot save path as one absolute, normalized directory (relative to `base`, else the server's working
-    directory), created private to this user when missing.  ValueError for anything else."""
+    directory), created private to this user when missing (0700).  A directory created here is not provisioned for a
+    group consumer: for handoff, provide an existing directory traversable by the group with the right GID on the
+    files (a setgid directory, for example).  Existing 0600 slot files stay unreadable to the group until rewritten.
+    ValueError for anything else."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("slot_save_path must be a directory path (a string)")
     if any(ord(c) < 32 for c in value):

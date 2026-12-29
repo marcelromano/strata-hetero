@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
+from serve.kv_occupancy import KVOccupancy  # noqa: E402
 from serve.server import (ByteTokenizer, Service, StrataEngine, serve, slot_filename_problem,  # noqa: E402
                           slot_save_dir)
 
@@ -35,7 +36,10 @@ class FakeProc:
 
     def write(self, s):
         self.sent.append(s)
-        cmd, _, path = s.strip().partition(" ")
+        head, _, rest = s.strip().partition(" ")
+        cmd, path = head, rest
+        if cmd in ("SAVE", "RESTORE") and path[:1].isdigit():   # a batch engine: SAVE <slot> <path>
+            _, _, path = path.partition(" ")
         script = self.engine.script
         if script is not None:                      # a scripted answer: a list of lines, None = the process ends
             # played by its own thread, like the real engine's output: write() returns at once, so the server's
@@ -130,7 +134,8 @@ class Slots(unittest.TestCase):
                                      headers=headers or {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return r.status, json.loads(r.read())
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else {})
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, json.loads(e.read())
@@ -167,6 +172,31 @@ class Slots(unittest.TestCase):
         self.assertEqual(s, 200, b)
         self.assertEqual((b["id_slot"], b["filename"], b["n_restored"], b["n_read"]), (0, "b.bin", 62993, 1234))
         self.assertAlmostEqual(b["timings"]["restore_ms"], 560.2)
+
+    def test_restore_updates_solo_slot_occupancy(self):
+        """ (): a solo restore publishes the confirmed RESTORED token count as the slot's
+        occupied and peak cells, not the zero from an untouched status."""
+        from serve.kv_occupancy import KVOccupancy
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        self.engine.kv_occupancy = KVOccupancy(1)
+        self.engine.kv_occupancy.begin_turn(0, 12)
+        self.engine.kv_occupancy.observe(0, 999)
+
+        def cleanup():
+            with self.svc.status_lock:
+                self.svc.status.pop("prompt_tokens", None)
+            if not had_occ:
+                self.engine.__dict__.pop("kv_occupancy", None)
+        self.addCleanup(cleanup)
+        self.post("/slots/0?action=save", {"filename": "solo-occ.bin"})
+        s, b = self.post("/slots/0?action=restore", {"filename": "solo-occ.bin"})
+        self.assertEqual((s, b.get("n_restored")), (200, 62993), b)
+        slot = self.get("/slots")[1][0]
+        self.assertEqual(slot["kv_occupancy"],
+                         {"occupied_cells": 62993, "peak_cells": 62993, "limit_cells": None})
+        self.assertEqual(slot["n_prompt_tokens"], 62993)
+        self.assertEqual(self.engine.kv_occupancy.view(0),
+                         {"occupied_cells": 62993, "peak_cells": 62993, "limit_cells": None})
 
     def test_refused_file_is_an_error_not_a_success(self):
         self.post("/slots/0?action=save", {"filename": "c.bin"})
@@ -416,8 +446,9 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.svc.unload(idle_for=60), "busy")        # just active: the idle unload waits
 
     def test_only_slot_zero_and_known_actions(self):
-        self.assertEqual(self.post("/slots/1?action=save", {"filename": "d.bin"})[0], 400)
+        self.assertEqual(self.post("/slots/1?action=save", {"filename": "d.bin"})[0], 400)   # no batch slot 1
         self.assertEqual(self.post("/slots/0?action=erase_all", {"filename": "d.bin"})[0], 400)
+        self.assertEqual(self.post("/slots/x?action=save", {"filename": "d.bin"})[0], 400)
         self.assertEqual(self.engine.proc.sent, [])
 
     def test_disabled_without_a_slot_save_path(self):
@@ -429,16 +460,553 @@ class Slots(unittest.TestCase):
             self.svc.slot_save_path = saved
         self.assertEqual(s, 501, b)
 
-    def test_refused_with_parallel_requests(self):
-        """#465: batch slots do not hold the FIFO, so a session file is refused before anything reaches the engine."""
+    def test_parallel_requests_serve_the_named_slot(self):
+        """: with batch slots any slot is served, one at a time, and the slot goes on the command line."""
         self.engine.batch = 2
+        self.engine.info = {"slot_files": "2"}
         try:
-            s, b = self.post("/slots/0?action=save", {"filename": "p.bin"})
+            self.engine.slot_cv = threading.Condition()
+            self.engine.ctl = threading.Lock()
+            self.engine.slot_busy = [False, False]
+            self.engine.slot_claims, self.engine.slot_releasing = set(), set()
+            self.engine._orphan_seen = {}
+            s, b = self.post("/slots/1?action=save", {"filename": "p.bin"})
+        finally:
+            self.engine.batch = 0
+            self.engine.info = {}
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["id_slot"], 1)
+        self.assertEqual(self.engine.proc.sent, [f"SAVE 1 {Path(self.dir.name, 'p.bin')}\n"])
+
+    def test_a_parallel_request_on_a_slot_the_engine_cannot_file_is_refused(self):
+        """per-slot files need the engine's INFO slot_files; an engine without them serves slot 0 only."""
+        self.engine.batch = 2
+        self.engine.info = {}
+        try:
+            s, b = self.post("/slots/1?action=save", {"filename": "p.bin"})
         finally:
             self.engine.batch = 0
         self.assertEqual(s, 501, b)
-        self.assertIn("parallel", b["error"]["message"])
+        self.assertEqual(b["error"]["kind"], "unsupported")
         self.assertEqual(self.engine.proc.sent, [])
+
+    def test_save_and_restore_every_batch_slot(self):
+        """P0 slot-ops: save -> restore across all slots 0..np-1 through the named slot."""
+        self.parallel_engine(3)
+        for b in range(3):
+            name = f"slot-{b}.bin"
+            s, out = self.post(f"/slots/{b}?action=save", {"filename": name})
+            self.assertEqual((s, out.get("id_slot")), (200, b), out)
+            s, out = self.post(f"/slots/{b}?action=restore", {"filename": name})
+            self.assertEqual((s, out.get("id_slot")), (200, b), out)
+        sent = self.engine.proc.sent
+        self.assertEqual(len(sent), 6)
+        self.assertEqual([Path(x.split()[2]).name for x in sent[::2]],
+                         [f"slot-{b}.bin" for b in range(3)])
+
+    def parallel_engine(self, slots=2):
+        """The mock engine as a batch server: `slots` batch slots, each with a session the engine can file."""
+        self.engine.batch = slots
+        self.engine.info = {"slot_files": str(slots)}
+        self.engine.slot_cv = threading.Condition()
+        self.engine.ctl = threading.Lock()
+        self.engine.slot_busy = [False] * slots
+        self.engine.slot_claims, self.engine.slot_releasing = set(), set()
+        self.engine._orphan_seen = {}
+        self.engine.slot_held = [[] for _ in range(slots)]
+        self.engine.slot_prompt = [[] for _ in range(slots)]
+        self.engine.slot_used = [0.0] * slots
+
+        def undo():
+            self.engine.batch = 0
+            self.engine.info = {}
+        self.addCleanup(undo)
+
+    def test_an_op_id_runs_once_and_its_terminal_answer_is_read_again(self):
+        """: a retry with the same op_id and payload reads the terminal answer; the slot file is written once."""
+        cap = self.get("/slot-operations")[1]
+        op = {"op_id": "11111111-2222-3333-4444-555555555555", "owner_seq": cap["next_seq"],
+              "engine_epoch": cap["engine_epoch"], "engine_id": cap["engine_id"]}
+        s, b = self.post("/slots/0?action=save", {"filename": "once.bin", **op})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["op"]["status"], "completed")
+        self.assertEqual(len(self.engine.proc.sent), 1)
+        s, again = self.post("/slots/0?action=save", {"filename": "once.bin", **op})
+        self.assertEqual(s, 200, again)
+        self.assertEqual(again["op"]["status"], "completed")
+        self.assertEqual(len(self.engine.proc.sent), 1, "the retry never reached the engine")
+        # the same op_id with another payload is a conflict, not a retry
+        s, conflict = self.post("/slots/0?action=save", {"filename": "other.bin", **op})
+        self.assertEqual(s, 409, conflict)
+        # its answer is kept until the owner acks it
+        s, one = self.get("/slot-operations/" + op["op_id"])
+        self.assertEqual((s, one["status"]), (200, "completed"))
+        self.assertEqual(self.post("/slot-operations/%s/ack" % op["op_id"],
+                                   {"owner": cap["owner"], "engine_id": cap["engine_id"],
+                                    "engine_epoch": cap["engine_epoch"], "owner_seq": op["owner_seq"]})[0], 204)
+        self.assertEqual(self.get("/slot-operations/" + op["op_id"])[0], 404)
+        # the ack frees the next sequence number
+        self.assertEqual(self.get("/slot-operations")[1]["next_seq"], op["owner_seq"] + 1)
+
+    def test_a_retry_before_the_terminal_answer_is_a_202(self):
+        """A5: the same op_id again while the operation still runs answers its status (202), not a 200 with an
+        empty body - which a client would read as a completed operation that saved nothing."""
+        cap = self.get("/slot-operations")[1]
+        op = {"op_id": "01020304-0506-0708-090a-0b0c0d0e0f10", "owner_seq": cap["next_seq"],
+              "engine_epoch": cap["engine_epoch"], "engine_id": cap["engine_id"]}
+        self.engine.script = [0.5, "SAVED 1 2 3.0\n"]          # the save takes half a second
+        first = {}
+        t = threading.Thread(target=lambda: first.update(r=self.post("/slots/0?action=save",
+                                                                     {"filename": "later.bin", **op})))
+        t.start()
+        time.sleep(0.15)
+        s, again = self.post("/slots/0?action=save", {"filename": "later.bin", **op})
+        self.assertEqual(s, 202, again)
+        self.assertEqual(again["op"]["status"], "running")
+        self.assertNotIn("n_saved", again)
+        t.join(10)
+        self.assertEqual(first["r"][0], 200)
+        s, done = self.post("/slots/0?action=save", {"filename": "later.bin", **op})
+        self.assertEqual(s, 200)
+        self.assertEqual(done["op"]["status"], "completed")
+        self.assertEqual(len(self.engine.proc.sent), 1, "neither the retry nor the read-again ran the save")
+
+    def test_a_stale_epoch_or_sequence_is_refused(self):
+        cap = self.get("/slot-operations")[1]
+        base = {"owner_seq": cap["next_seq"], "engine_epoch": cap["engine_epoch"], "engine_id": cap["engine_id"]}
+        s, b = self.post("/slots/0?action=save",
+                         {"filename": "stale.bin", "op_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                          **base, "engine_epoch": "00000000-0000-0000-0000-000000000000"})
+        self.assertEqual(s, 409, b)
+        s, b = self.post("/slots/0?action=save",
+                         {"filename": "stale.bin", "op_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                          **base, "owner_seq": cap["next_seq"] + 5})
+        self.assertEqual(s, 409, b)
+        self.assertEqual(self.engine.proc.sent, [])
+
+    def test_a_failed_operation_is_terminal_too(self):
+        cap = self.get("/slot-operations")[1]
+        self.engine.fail = True
+        s, b = self.post("/slots/0?action=save", {"filename": "fail.bin", "op_id": "99999999-8888-7777-6666-555555555555",
+                                                  "owner_seq": cap["next_seq"], "engine_epoch": cap["engine_epoch"]})
+        self.assertEqual(s, 400, b)          # the engine's SERR, as an error with its kind
+        self.assertIn("no complete session", b["error"]["message"])
+        op = self.get("/slot-operations/99999999-8888-7777-6666-555555555555")[1]
+        self.assertEqual(op["status"], "failed")
+        self.assertIn("no complete session", op["error"])
+        self.assertEqual(self.post("/slot-operations/99999999-8888-7777-6666-555555555555/ack",
+                                   {"owner": cap["owner"], "engine_id": cap["engine_id"],
+                                    "engine_epoch": cap["engine_epoch"], "owner_seq": cap["next_seq"]})[0], 204)
+
+    def test_ack_of_a_running_operation_is_refused(self):
+        cap = self.get("/slot-operations")[1]
+        self.engine.script = [0.5, "SAVED 1 2 3.0\n"]
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.post(
+            "/slots/0?action=save", {"filename": "run.bin", "op_id": "12341234-1234-1234-1234-123412341234",
+                                     "owner_seq": cap["next_seq"], "engine_epoch": cap["engine_epoch"]})))
+        t.start()
+        time.sleep(0.15)
+        s, b = self.post("/slot-operations/12341234-1234-1234-1234-123412341234/ack",
+                         {"owner": cap["owner"], "engine_id": cap["engine_id"],
+                          "engine_epoch": cap["engine_epoch"], "owner_seq": cap["next_seq"]})
+        self.assertEqual(s, 409, b)
+        t.join(10)
+        self.assertEqual(out["r"][0], 200)
+
+    def test_a_full_ledger_refuses_with_503(self):
+        """ (): the admission cardinality of the slot operation ledger: with no room for another unacked
+        operation the request is refused with a 503 (and retried later), never run without a record."""
+        from serve.server_parts.slot_operations import SlotOperationRegistry
+        cap = self.get("/slot-operations")[1]
+        saved = self.svc.slot_ops
+        full = SlotOperationRegistry(cap["engine_id"], owner=cap["owner"], epoch=cap["engine_epoch"], capacity=1)
+        self.svc.slot_ops = full
+        try:
+            first = {"op_id": "11111111-1111-1111-1111-111111111111", "owner_seq": 1,
+                     "engine_epoch": cap["engine_epoch"], "engine_id": cap["engine_id"]}
+            engine_calls = len(self.engine.proc.sent)
+            s, b = self.post("/slots/0?action=save", {"filename": "one.bin", **first})
+            self.assertEqual(s, 200, b)
+            # the first answer is terminal and unacked (still in the ledger, its seq not acknowledged yet): no room
+            # for a second one
+            s, b = self.post("/slots/0?action=save", {"filename": "two.bin", "op_id": "22222222-2222-2222-2222-222222222222",
+                                                     "owner_seq": 1, "engine_epoch": cap["engine_epoch"],
+                                                     "engine_id": cap["engine_id"]})
+            self.assertEqual(s, 503, b)
+            self.assertIn("capacity", b["error"]["message"])
+            self.assertEqual(len(self.engine.proc.sent), engine_calls + 1, "the refused one never reached the engine")
+            self.assertIsNone(full.get("22222222-2222-2222-2222-222222222222"))
+        finally:
+            self.svc.slot_ops = saved
+
+    def test_slot_operations_need_a_slot_save_path(self):
+        saved = self.svc.slot_save_path
+        self.svc.slot_save_path = None
+        try:
+            self.assertEqual(self.get("/slot-operations")[0], 501)
+        finally:
+            self.svc.slot_save_path = saved
+
+    def test_parallel_restore_updates_the_slot_the_server_shows(self):
+        """: a restore into slot 1 replaces what the server believes slot 1 holds; it reads the
+        RESTORED parser's token count (not a fabricated `ids` list) and tolerates a fake engine without
+        kv_occupancy."""
+        self.parallel_engine()
+        self.assertFalse(hasattr(self.engine, "kv_occupancy"))
+        self.post("/slots/1?action=save", {"filename": "held.bin"})
+        s, b = self.post("/slots/1?action=restore", {"filename": "held.bin"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["n_restored"], 62993)
+        self.assertEqual(len(self.engine.slot_held[1]), 62993)
+        self.assertEqual(self.engine.slot_prompt[1], [])
+
+    def test_kvslot_protocol_reports_shared_cow_without_duplicating_cells(self):
+        """KVSLOT: real per-slot cells from the engine; shared CoW pages are logical in seq_cells,
+        exclusive in occupancy so summing slots never counts the shared prefix twice."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(2)
+        self.engine.slot_live = [None, None]
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        self.engine.kv_occupancy = KVOccupancy(2)
+        self.engine.kv_capacity = {}
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+        self.addCleanup(cleanup)
+        # slot 0 and slot 1 share a CoW prefix: each holds 10 logical pages, owns 4 exclusive;
+        # the arena has 8 physical pages used of 16 (page_size 4 cells).
+        self.engine._handle_kvslot("KVSLOT 0 10 4 8 16 4\n")
+        self.engine._handle_kvslot("KVSLOT 1 10 4 8 16 4\n")
+        self.engine.kv_occupancy.observe(0, 999)   # token estimate must not overwrite engine cells
+        slots = self.get("/slots")[1]
+        self.assertEqual([s["kv_occupancy"]["occupied_cells"] for s in slots], [16, 16])
+        self.assertEqual([s["kv_occupancy"]["peak_cells"] for s in slots], [16, 16])
+        self.assertEqual([s["kv_capacity"]["seq_cells"] for s in slots], [40, 40])
+        self.assertEqual([s["kv_capacity"]["seq_exclusive_cells"] for s in slots], [16, 16])
+        # No duplication: two slots' exclusive occupancy equals the arena's 8 used pages once.
+        self.assertEqual(sum(s["kv_occupancy"]["occupied_cells"] for s in slots),
+                         self.engine.kv_capacity[0]["used_pages"] * self.engine.kv_capacity[0]["page_size"])
+        self.assertEqual(self.engine.kv_capacity[0]["total_pages"], 16)
+
+    def test_paged_restore_kvslot_and_callback_order_is_deterministic(self):
+        """ : RESTORED's token callback and the engine KVSLOT sample yield the same 8/8
+        (2 pages x 4 cells) whichever one is processed first."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(2)
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+            if prev_main is None:
+                self.engine.__dict__.pop("kv_main_capacity", None)
+            else:
+                self.engine.kv_main_capacity = prev_main
+        self.addCleanup(cleanup)
+        for order in ("pump_first", "callback_first"):
+            with self.subTest(order=order):
+                self.engine.kv_occupancy = KVOccupancy(2)
+                self.engine.kv_capacity = {}
+                self.engine.kv_main_capacity = None
+                self.engine.slot_live = [None, None]
+                r = {"tokens": 5, "bytes": 10, "ms": 1.0}
+                lines = ("KVSLOT 1 2 2 2 8 4\n",)
+                if order == "pump_first":
+                    self.engine._handle_kvslot(lines[0])
+                    self.svc._after_slot_file(1, "restore", "x.bin", r)
+                else:
+                    self.svc._after_slot_file(1, "restore", "x.bin", r)
+                    self.engine._handle_kvslot(lines[0])
+                self.assertEqual(self.engine.kv_occupancy.view(1),
+                                 {"occupied_cells": 8, "peak_cells": 8, "limit_cells": None})
+                self.assertEqual(self.engine.kv_capacity[1]["seq_exclusive_cells"], 8)
+
+    def test_restore_fallback_cannot_erase_a_kvslot_that_arrives_between_check_and_write(self):
+        """ : a 5-token restore with a 2-page x 4-cell KVSLOT must end at 8/8 in solo and batch.
+        The hook forces the old interleaving (KVSLOT applied after engine_reported() returned False
+        and before the fallback write); the atomic check-and-write must keep the engine sample."""
+        from serve.kv_occupancy import KVOccupancy
+        for batch in (0, 2):
+            with self.subTest(batch=batch):
+                if batch:
+                    self.parallel_engine(batch)
+                else:
+                    self.engine.batch = 0
+                    self.engine.info = {}
+                had_occ = hasattr(self.engine, "kv_occupancy")
+                prev_occ = getattr(self.engine, "kv_occupancy", None)
+                prev_cap = getattr(self.engine, "kv_capacity", None)
+                prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+                def cleanup():
+                    if had_occ:
+                        self.engine.kv_occupancy = prev_occ
+                    else:
+                        self.engine.__dict__.pop("kv_occupancy", None)
+                    if prev_cap is None:
+                        self.engine.__dict__.pop("kv_capacity", None)
+                    else:
+                        self.engine.kv_capacity = prev_cap
+                    if prev_main is None:
+                        self.engine.__dict__.pop("kv_main_capacity", None)
+                    else:
+                        self.engine.kv_main_capacity = prev_main
+                self.addCleanup(cleanup)
+                slots = max(1, batch)
+                self.engine.kv_occupancy = KVOccupancy(slots)
+                self.engine.kv_capacity = {}
+                self.engine.kv_main_capacity = None
+                self.engine.slot_live = [None] * slots
+                slot = 1 if batch else 0
+                occ = self.engine.kv_occupancy
+                orig = occ.engine_reported
+                applied = []
+
+                def racing_engine_reported(b, _orig=orig, _applied=applied, _slot=slot):
+                    res = _orig(b)
+                    if not res:
+                        # KVSLOT lands between the old check and the fallback write
+                        self.engine._handle_kvslot(f"KVSLOT {_slot} 2 2 2 8 4\n")
+                        _applied.append(True)
+                    return res
+
+                occ.engine_reported = racing_engine_reported
+                self.svc._after_slot_file(slot, "restore", "x.bin",
+                                          {"tokens": 5, "bytes": 10, "ms": 1.0})
+                if not applied:
+                    self.engine._handle_kvslot(f"KVSLOT {slot} 2 2 2 8 4\n")
+                self.assertEqual(occ.view(slot),
+                                 {"occupied_cells": 8, "peak_cells": 8, "limit_cells": None})
+                self.assertEqual(self.engine.kv_capacity[slot]["seq_exclusive_cells"], 8)
+
+    def test_disjoint_cow_groups_count_each_shared_page_once(self):
+        """ : four slots in two disjoint CoW pairs (each sharing 3 pages of 4 cells, used=6)
+        publish 24 physical cells split fairly (6 per slot, pair sums 12/12), not 24/0 on the first pair."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(4)
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+            if prev_main is None:
+                self.engine.__dict__.pop("kv_main_capacity", None)
+            else:
+                self.engine.kv_main_capacity = prev_main
+        self.addCleanup(cleanup)
+        self.engine.kv_occupancy = KVOccupancy(4)
+        self.engine.kv_capacity = {}
+        self.engine.kv_main_capacity = None
+        self.engine.slot_live = [None] * 4
+        for s in range(4):
+            self.engine._handle_kvslot(f"KVSLOT {s} 3 0 6 8 4\n")
+        self.engine._handle_kvslot("KVSLOT main 0 0 6 8 4\n")
+        slots = self.get("/slots")[1]
+        cells = [s["kv_occupancy"]["occupied_cells"] for s in slots]
+        self.assertEqual(cells, [6, 6, 6, 6])
+        self.assertEqual([cells[0] + cells[1], cells[2] + cells[3]], [12, 12])
+        self.assertEqual(sum(cells), 24)
+        self.assertEqual([s["kv_capacity"]["seq_exclusive_cells"] for s in slots], [0, 0, 0, 0])
+        self.assertEqual([s["kv_capacity"]["seq_cells"] for s in slots], [12, 12, 12, 12])
+
+    def test_disjoint_cow_groups_split_proportionally_by_shared_demand(self):
+        """ : a 3-page pair and a 1-page pair (used=4) split 12/4 cells between pairs
+        (6/6 and 2/2 per slot), keeping the arena total at 16 cells."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(4)
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+            if prev_main is None:
+                self.engine.__dict__.pop("kv_main_capacity", None)
+            else:
+                self.engine.kv_main_capacity = prev_main
+        self.addCleanup(cleanup)
+        self.engine.kv_occupancy = KVOccupancy(4)
+        self.engine.kv_capacity = {}
+        self.engine.kv_main_capacity = None
+        self.engine.slot_live = [None] * 4
+        for s in (0, 1):
+            self.engine._handle_kvslot(f"KVSLOT {s} 3 0 4 8 4\n")
+        for s in (2, 3):
+            self.engine._handle_kvslot(f"KVSLOT {s} 1 0 4 8 4\n")
+        self.engine._handle_kvslot("KVSLOT main 0 0 4 8 4\n")
+        slots = self.get("/slots")[1]
+        cells = [s["kv_occupancy"]["occupied_cells"] for s in slots]
+        self.assertEqual(cells, [6, 6, 2, 2])
+        self.assertEqual([cells[0] + cells[1], cells[2] + cells[3]], [12, 4])
+        self.assertEqual(sum(cells), 16)
+
+    def test_shared_cow_pages_count_once_and_release_refreshes_the_peer(self):
+        """ : A and B sharing 3 physical pages have zero exclusive each; /slots charges the
+        3 shared physical pages once, and releasing B makes A's 3 pages exclusive in its snapshot."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(2)
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+        self.addCleanup(cleanup)
+        self.engine.kv_occupancy = KVOccupancy(2)
+        self.engine.kv_capacity = {}
+        self.engine.slot_live = [None, None]
+        self.engine._handle_kvslot("KVSLOT 0 3 0 3 8 4\n")
+        self.engine._handle_kvslot("KVSLOT 1 3 0 3 8 4\n")
+        slots = self.get("/slots")[1]
+        self.assertEqual([s["kv_occupancy"]["occupied_cells"] for s in slots], [6, 6])
+        self.assertEqual(sum(s["kv_occupancy"]["occupied_cells"] for s in slots), 12)
+        self.assertEqual([s["kv_capacity"]["seq_exclusive_cells"] for s in slots], [0, 0])
+        self.assertEqual([s["kv_capacity"]["seq_cells"] for s in slots], [12, 12])
+        # B releases its shared references; A's 3 pages become exclusive (engine re-emits both).
+        self.engine._handle_kvslot("KVSLOT 1 0 0 3 8 4\n")
+        self.engine._handle_kvslot("KVSLOT 0 3 3 3 8 4\n")
+        slots = self.get("/slots")[1]
+        self.assertEqual(sum(s["kv_occupancy"]["occupied_cells"] for s in slots), 12)
+        self.assertEqual(slots[0]["kv_capacity"]["seq_exclusive_cells"], 12)
+        self.assertEqual(slots[0]["kv_occupancy"]["occupied_cells"], 12)
+        self.assertEqual(slots[1]["kv_capacity"]["seq_exclusive_cells"], 0)
+        self.assertEqual(slots[1]["kv_occupancy"]["occupied_cells"], 0)
+
+    def test_main_session_kvslot_never_overwrites_batch_slot_zero(self):
+        """ : the working session is `KVSLOT main`; in batch it is not slot 0, while in solo
+        the main session is the only slot."""
+        from serve.kv_occupancy import KVOccupancy
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+            if prev_main is None:
+                self.engine.__dict__.pop("kv_main_capacity", None)
+            else:
+                self.engine.kv_main_capacity = prev_main
+        self.addCleanup(cleanup)
+        self.parallel_engine(2)
+        self.engine.kv_occupancy = KVOccupancy(2)
+        self.engine.kv_capacity = {}
+        self.engine.kv_main_capacity = None
+        self.engine.slot_live = [None, None]
+        self.engine._handle_kvslot("KVSLOT 0 5 5 5 8 4\n")
+        self.engine._handle_kvslot("KVSLOT main 0 0 5 8 4\n")
+        self.assertEqual(self.engine.kv_occupancy.view(0),
+                         {"occupied_cells": 20, "peak_cells": 20, "limit_cells": None})
+        self.assertEqual(self.engine.kv_capacity[0]["seq_exclusive_cells"], 20)
+        self.assertEqual(self.engine.kv_main_capacity["seq_cells"], 0)
+        # solo: batch 0/1, main is slot 0
+        self.engine.batch = 0
+        self.engine.kv_occupancy = KVOccupancy(1)
+        self.engine.kv_capacity = {}
+        self.engine._handle_kvslot("KVSLOT main 2 2 2 8 4\n")
+        self.assertEqual(self.engine.kv_occupancy.view(0),
+                         {"occupied_cells": 8, "peak_cells": 8, "limit_cells": None})
+        self.assertEqual(self.engine.kv_capacity[0]["seq_exclusive_cells"], 8)
+
+    def test_kvslot_owned_micro_pages_exact_pair_and_trio(self):
+        """ : engine-owned fractions close exactly for a disjoint pair and trio (page_size 2).
+        Pair shares 6 pages -> each slot owns 3 pages (6 cells), pair sum 12; trio shares 6 pages
+        -> each owns 2 pages (4 cells), trio sum 12; arena total is 24 cells with zero heuristic."""
+        from serve.kv_occupancy import KVOccupancy
+        self.parallel_engine(5)
+        had_occ = hasattr(self.engine, "kv_occupancy")
+        prev_occ = getattr(self.engine, "kv_occupancy", None)
+        prev_cap = getattr(self.engine, "kv_capacity", None)
+        prev_main = getattr(self.engine, "kv_main_capacity", None)
+
+        def cleanup():
+            if had_occ:
+                self.engine.kv_occupancy = prev_occ
+            else:
+                self.engine.__dict__.pop("kv_occupancy", None)
+            if prev_cap is None:
+                self.engine.__dict__.pop("kv_capacity", None)
+            else:
+                self.engine.kv_capacity = prev_cap
+            if prev_main is None:
+                self.engine.__dict__.pop("kv_main_capacity", None)
+            else:
+                self.engine.kv_main_capacity = prev_main
+        self.addCleanup(cleanup)
+        self.engine.kv_occupancy = KVOccupancy(5)
+        self.engine.kv_capacity = {}
+        self.engine.kv_main_capacity = None
+        self.engine.slot_live = [None] * 5
+        for s in (0, 1):  # pair: 6 pages at refcount 2 -> 3.0 pages = 6 cells each
+            self.engine._handle_kvslot(f"KVSLOT {s} 6 0 12 24 2 3000000\n")
+        for s in (2, 3, 4):  # trio: 6 pages at refcount 3 -> 2.0 pages = 4 cells each
+            self.engine._handle_kvslot(f"KVSLOT {s} 6 0 12 24 2 1999998\n")
+        self.engine._handle_kvslot(f"KVSLOT main 0 0 12 24 2 0\n")
+        slots = self.get("/slots")[1]
+        cells = [s["kv_occupancy"]["occupied_cells"] for s in slots]
+        self.assertEqual(cells, [6, 6, 4, 4, 4])
+        self.assertEqual(cells[0] + cells[1], 12)
+        self.assertEqual(cells[2] + cells[3] + cells[4], 12)
+        self.assertEqual(sum(cells), 24)
+
+    def get(self, path):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read() or b"{}")
 
     def test_waits_for_a_running_request(self):
         """A save never interleaves with a generation: it takes the same FIFO."""

@@ -172,46 +172,38 @@ class MuseGlimmerServingVision(unittest.TestCase):
         self.assertEqual(max_new, 4096 - server.CTX_SLACK - 68)
         svc.drop_embeddings()
 
-    def test_muse_image_request_runs_exclusive_solo_gen_in_batch_mode(self):
+    def _batch_engine(self, *, muse=False):
         import queue
         import threading
         from serve import server
+
         eng = object.__new__(server.StrataEngine)
-        eng.muse_engine = True
-        eng.hy4_engine = False
-        eng.inkling_engine = False
-        eng.ling32_engine = False
-        eng.nemochonk_engine = False
-        eng.split_engine = False
-        eng.batch = 2
-        eng.gen = 1
-        eng.ctl = threading.Lock()
-        eng.ctl_epoch = 0
-        eng.slot_cv = threading.Condition()
-        eng.slot_busy = [False, False]
-        eng.slot_claims = set()
-        eng.slot_releasing = set()
-        eng.slot_held = [[], []]
-        eng.slot_prompt = [[], []]
-        eng.slot_used = [0.0, 0.0]
-        eng.slot_live = [None, None]
-        eng.waiting = 0
-        eng.admitting = 0
-        eng.wait_lens = []
-        eng.arrivals = []
+        eng.muse_engine = muse
+        eng.batch, eng.gen = 3, 1
+        eng.ctl, eng.slot_cv = threading.Lock(), threading.Condition()
+        eng.ctl_epoch = eng.waiting = eng.admitting = 0
+        eng.slot_busy = [False] * 3
+        eng.slot_claims, eng.slot_releasing = set(), set()
+        eng.slot_held = [[], [], []]
+        eng.slot_prompt = [[], [], []]
+        eng.slot_used, eng.slot_live = [0.0] * 3, [None] * 3
+        eng.wait_lens, eng.arrivals = [], []
         eng.lines = queue.Queue()
-        eng.slot_q = [queue.Queue(), queue.Queue()]
-        eng.info = {"images": 1}
+        eng.slot_q = [queue.Queue() for _ in eng.slot_busy]
+        eng.info = {"images": 1, "slot_cache": 1}
         eng.alive = lambda: True
+        eng._last_done = eng._ctl_mode = eng._ctl_result = eng._yielded = None
+        eng._ctl_erred = False
+        eng.last = {}
+        return eng
+
+    def test_muse_image_request_runs_exclusive_solo_gen_in_batch_mode(self):
+        import threading
+
+        eng = self._batch_engine(muse=True)
         sent = []
         eng._send = sent.append
         eng._send_for = lambda born, line: sent.append(line)
-        eng._last_done = None
-        eng._ctl_mode = None
-        eng._ctl_result = None
-        eng._yielded = None
-        eng._ctl_erred = False
-        eng.last = {}
         def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
             # Must NOT allow stop_when interruption / promotion to BGEN
             assert stop_when is None
@@ -227,45 +219,14 @@ class MuseGlimmerServingVision(unittest.TestCase):
         self.assertTrue(sent[0].startswith("GEN 1 image=sample.png "))
 
     def test_image_drain_flag_blocks_may_go_solo(self):
-        import queue
         import threading
-        import time
-        from serve import server
-        eng = object.__new__(server.StrataEngine)
-        eng.muse_engine = True
-        eng.hy4_engine = False
-        eng.inkling_engine = False
-        eng.ling32_engine = False
-        eng.nemochonk_engine = False
-        eng.split_engine = False
-        eng.batch = 2
-        eng.gen = 1
-        eng.ctl = threading.Lock()
-        eng.ctl_epoch = 0
-        eng.slot_cv = threading.Condition()
-        eng.slot_busy = [True, False]
-        eng.slot_claims = {0}
-        eng.slot_releasing = set()
-        eng.slot_held = [[], []]
-        eng.slot_prompt = [[], []]
-        eng.slot_used = [0.0, 0.0]
-        eng.slot_live = [None, None]
-        eng.waiting = 0
-        eng.admitting = 0
-        eng.wait_lens = []
-        eng.arrivals = []
-        eng.lines = queue.Queue()
-        eng.slot_q = [queue.Queue(), queue.Queue()]
-        eng.info = {"images": 1, "slot_cache": 1}
-        eng.alive = lambda: True
-        eng._send = lambda line: None
-        eng._send_for = lambda born, line: None
-        eng._last_done = None
-        eng._ctl_mode = None
-        eng._ctl_result = None
-        eng._yielded = None
-        eng._ctl_erred = False
-        eng.last = {}
+
+        eng = self._batch_engine()
+        eng.slot_busy[0] = True
+        eng.slot_claims.add(0)
+        sent = []
+        eng._send = sent.append
+        eng._send_for = lambda born, line: sent.append(line)
         observed = {}
         def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
             arrived(7)
@@ -273,20 +234,47 @@ class MuseGlimmerServingVision(unittest.TestCase):
             eng.last = {"finish": "stop", "generated": 1, "prompt_tokens": 68}
             yield True
         eng._control = fake_control
-        def release_slot():
-            time.sleep(0.05)
-            with eng.slot_cv:
-                observed["may_go_solo_while_draining"] = eng._may_go_solo(64, 0, None)
-                eng.slot_busy[0] = False
-                eng.slot_claims.discard(0)
-                eng.slot_cv.notify_all()
-        t = threading.Thread(target=release_slot)
-        t.start()
-        toks = list(eng.generate_batched([1, vision.PATCH, 2], 1, {"strata_hy4_images": ["sample.png"]}, threading.Event()))
-        t.join()
-        self.assertEqual([t for t in toks if t is not None], [7])
-        self.assertFalse(observed["may_go_solo_while_draining"])
-        self.assertEqual(getattr(eng, "_image_draining", 0), 0)
+        from contextlib import closing
+        cancel = threading.Event()
+        # Simulate a parked text prompt that needs ctl to finish.
+        with closing(eng.generate_batched([1, vision.PATCH, 2], 1, {}, cancel, embeddings="two.sve")) as gen:
+            self.assertIsNone(next(gen))
+            self.assertEqual(sent, [])
+            self.assertTrue(eng.ctl.acquire(blocking=False))
+            try:
+                self.assertFalse(eng._may_go_solo(64, 0, None))
+                with eng.slot_cv:
+                    eng.slot_busy[0] = False
+                    eng.slot_claims.discard(0)
+                    eng.slot_cv.notify_all()
+            finally:
+                eng.ctl.release()
+            self.assertEqual(list(gen), [7])
+        self.assertEqual(sent, [f"GENI 1 two.sve 1,{vision.PATCH},2"])
+        self.assertEqual(eng._image_draining, 0)
+
+    def test_visual_slot_blocks_text_until_background_stop_finishes(self):
+        import threading
+        import time
+        from serve.server import QueueWaitExpired
+
+        eng = self._batch_engine()
+        eng._exclusive_image_slot = (eng.gen, 2)
+        eng.slot_busy[2] = True
+        eng.slot_releasing.add(2)
+        cancel = threading.Event()
+        cancel._strata_queue_deadline = time.monotonic() + 0.02
+        with self.assertRaises(QueueWaitExpired):
+            list(eng._take_control(cancel, 10))
+        self.assertFalse(eng.ctl.locked())
+        eng.slot_busy[2] = False
+        eng.slot_releasing.discard(2)
+        cancel._strata_queue_deadline = None
+        with self.assertRaises(StopIteration) as result:
+            next(eng._take_control(cancel, 10))
+        self.assertTrue(result.exception.value)
+        self.assertIsNone(eng._exclusive_image_slot)
+        eng.ctl.release()
 
     def test_normalize_image_rejects_truncated_iend_converts_rle_bmp_and_checks_no_pillow_limits(self):
         import builtins

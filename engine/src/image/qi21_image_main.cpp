@@ -30,13 +30,7 @@
 // with the names tools/image/gate/stage_hooks.py uses (tokens, cond, noise, dit_x_k, dit_t_k, vel_k, latent, vae_in,
 // vae_out; float32 / int32 with a .shape file) for the checks against sd.cpp's dumps.
 //
-// Build (CUDA; the noise table from `python tools/image/sdcpp_noise/apply.py --prepare NOISEINC`):
-//   nvcc -O3 -std=c++17 -arch=native -Iinclude -Isrc/image/te -Isrc/image/vae -Itools/image/sdcpp_noise -INOISEINC
-//        -Xcompiler -ffp-contract=off src/image/qi21_image_main.cpp src/image/pipeline/qi21_glue.cpp
-//        src/image/te/qwen2_tok.cpp src/image/te/qwen3vl_te.cu src/image/te/te_dequant.cu src/image/te/te_dequant_host.cpp
-//        src/image/dit/qi21_dit.cu src/image/dit/qi21_kernels.cu src/image/dit/dit_gemm.cu src/image/dit/qi21_rope.cpp
-//        src/image/vae/wan_vae.cu src/image/vae/qi21_pixels.cpp src/image/noise/qi21_noise.cpp
-//        src/image/sample/qi21_sampler.cpp src/image/png/png_write.cpp -lcublas -o strata-image
+// Optional source; the default public build and test preset do not include this program.
 // HIP: written against include/strata/hip_compat like the parts; not compiled yet (owed, p620).
 #include "strata/image/png_write.hpp"
 #include "strata/image/qi21_dit.hpp"

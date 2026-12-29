@@ -161,11 +161,17 @@ int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int6
 int64_t shared_kv_exclusive_pages(const SharedKvBinding& b);
 int64_t shared_kv_exclusive_pages(const SessionState& s);
 
+/// Thread-safe (arena mutex) snapshot of `b`/`s` plus its arena counters (pages).
+SharedKvSlotUsage shared_kv_slot_usage(const SharedKvBinding& b);
+SharedKvSlotUsage shared_kv_slot_usage(const SessionState& s);
+
 /// Largest contiguous mapped prefix cell count `<= upto_cells` in `b` (all logical pages `[0, ceil(res/ps))` >= 0).
 int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cells);
 
 /// Ensure every logical page covering [pos0, pos0 + n_tokens) is mapped with refcount == 1 (alloc / CoW).
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
+bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err,
+                             bool preserve_pages);
 bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
 
 /// Zero-copy CoW prefix sharing: `to` shares physical pages [0, ceil(upto_cells / page_size)) of `from` (refcount++).

@@ -55,6 +55,7 @@ class LogprobEntries:
         self.pending = []                          # entries read but not yet given to a piece of text
         self.owner = owner                         # the request's cancel Event (LPLines)
         self.lines = None                          # this request's current LPLines, kept once seen
+        self.last = None                           # the last entry given out: the held bytes are its token's tail
 
     def spell(self, eng, text: str) -> list:
         """The entries whose tokens spell `text`, the next piece of the reply."""
@@ -71,15 +72,34 @@ class LogprobEntries:
                 b = next((j for j in range(a + 1, len(at)) if at[j] == end), None)
                 if b is not None:
                     out, self.pending = self.pending[a:b], self.pending[b:]
+                    if out:
+                        self.last = out[-1]        # what the held bytes at the end belong to
                     return out
             i = joined.find(text, i + 1)
         out, self.pending = self.pending, []
+        if out:
+            self.last = out[-1]
         return out
 
     def raw(self, t):
         if hasattr(self.tok, "token_bytes"):
             return self.tok.token_bytes(t)
         return self.tok.decode([t]).encode("utf-8")
+
+    def flush(self) -> list:
+        """The entries of the bytes still held at the end of the reply (an incomplete character reads as U+FFFD,
+        as in Detokenizer.flush).  A complete reply has nothing held: [].
+
+        The held bytes are the tail of the last token's bytes, so the entry carries that token's logprob (and
+        alternatives) instead of None - an OpenAI client reads a content entry's logprob as a number.  With no
+        entry before it there is nothing to attribute them to and the logprob is 0.0; the text is what the
+        client shows either way."""
+        text = self.inc.decode(b"", final=True)
+        if not text:
+            return []
+        last = self.last or {}
+        return [{"token": text, "logprob": last.get("logprob", 0.0), "bytes": list(text.encode("utf-8")),
+                 "top_logprobs": list(last.get("top_logprobs") or [])}]
 
     def take(self, eng) -> list:
         # the engine's current lines are this request's only when they carry its Event (a later generate pass
@@ -221,6 +241,8 @@ def openai_collect(chunks) -> dict:
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
+    if last.get("id_slot") is not None:
+        out["id_slot"] = last["id_slot"]
     if lps:
         out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
             {"reasoning_content": lps["reasoning_content"]} if lps.get("reasoning_content") else {})}

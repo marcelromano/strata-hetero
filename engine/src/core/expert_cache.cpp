@@ -3,19 +3,31 @@
 #include "strata/core/expert_cache_refuse.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
+// the gfx906 compat build (), which compiles this file as HIP without STRATA_USE_HIP.
+// N4 (--hip-expert-vmm, opt-in): on ROCm 6+ HIP where the device reports VMM, the segmented arena runs over
+// strata/core/vmm.hpp's VmmRange instead (the same hipMem* calls the elastic K/V uses); everywhere else (gfx906,
+// Metal, a device without VMM, or the option off) nothing changes.  The HIP path is a runtime choice, not a
+// compile-time one: the binary is the same and a card without VMM keeps the one block.
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
 #define STRATA_EC_NO_VMM 1
+#endif
+#if defined(STRATA_EC_NO_VMM) && defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// the HIP build can offer the VMM path at runtime (vmm.cpp has it for ROCm 6+); the CUDA driver-API code below
+// stays out of this build, and the segmented arena is the VmmRange's
+#define STRATA_EC_HIP_VMM_OPTION 1
+#undef STRATA_EC_NO_VMM
 #endif
 
 #include <thread>
 #include <mutex>
 #include <cuda_runtime.h>
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(STRATA_EC_NO_VMM) && !defined(STRATA_EC_HIP_VMM_OPTION)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
 #endif
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -323,7 +335,7 @@ bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
 // ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
 // runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
 // and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(STRATA_EC_NO_VMM) && !defined(STRATA_EC_HIP_VMM_OPTION)
 namespace {
 struct Vmm {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -401,7 +413,7 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
 }  // namespace
 #endif
 
-#if !defined(STRATA_EC_NO_VMM)
+#if !defined(STRATA_EC_NO_VMM) && !defined(STRATA_EC_HIP_VMM_OPTION)
 // the driver and this GPU offer the virtual memory functions the segmented arena needs (the check open_segmented makes first)
 static bool segmented_supported() {
     const Vmm& v = vmm();
@@ -411,12 +423,61 @@ static bool segmented_supported() {
            v.attribute(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS && supported;
 }
 #endif
+#if defined(STRATA_EC_HIP_VMM_OPTION)
+// N4: the opt-in HIP path.  Off by default (the option is set before `open`); it runs only where
+// strata/core/vmm.hpp reports VMM (ROCm 6+, a device that supports it, STRATA_HIP_VMM not 0), and gfx906 never
+// reaches this file's HIP-VMM build.
+bool g_hip_expert_vmm = false;
+bool hip_vmm_usable() { return g_hip_expert_vmm && vmm_available(); }
+#endif
 
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
     err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
     return false;
+#elif defined(STRATA_EC_HIP_VMM_OPTION)
+    // N4: the same arena over VmmRange (strata/core/vmm.hpp's ROCm 6+ HIP path), only when asked and the device
+    // reports VMM.  The chunks are the driver's granularity, and a segment is a whole number of them.
+    if (!g_hip_expert_vmm) {
+        (void) want;
+        err = "ExpertCache: --vram-elastic on HIP needs --hip-expert-vmm";
+        return false;
+    }
+    if (!vmm_available()) {
+        (void) want;
+        err = "ExpertCache: --vram-elastic needs the driver's virtual memory management, which this GPU or driver "
+              "does not offer (HIP: ROCm 6+ and a supporting device; gfx906 has none)";
+        return false;
+    }
+    auto r = std::make_unique<VmmRange>();
+    if (!r->reserve(want)) {
+        err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
+        return false;
+    }
+    const uint64_t g = vmm_granularity();
+    seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+    base_ = r->base();
+    reserved_ = (uint64_t) r->chunks() * g;
+    vmm_ = std::move(r);
+    for (uint64_t at = 0; at < reserved_; at += (uint64_t) seg_) {
+        segs_.push_back(0);   // its VmmRange chunk handle is the authority; the count only says how many
+        seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, reserved_ - at));
+    }
+    for (int64_t i = 0; i < (int64_t) segs_.size(); ++i) {
+        const int64_t c0 = i * seg_ / (int64_t) g, c1 = (i * seg_ + seg_size_[(size_t) i] + (int64_t) g - 1) / (int64_t) g;
+        if (!vmm_->map_range(c0, c1, [] { return (VmmChunk) 0; })) {
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %lld of %zu (%.2f GiB) of the "
+                          "segmented cache could not be allocated", (long long) i + 1, segs_.size(),
+                          (double) seg_size_[(size_t) i] / 1073741824.0);
+            err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
+            release_segmented();
+            return false;
+        }
+        mapped_segs_ = i + 1;
+    }
+    return true;
 #else
     const Vmm& v = vmm();
     int dev = 0, supported = 0;
@@ -466,7 +527,11 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_EC_HIP_VMM_OPTION)
+    if (base_ != nullptr) cudaDeviceSynchronize();
+    if (vmm_) vmm_->release();   // every mapped chunk unmapped and freed, then the addresses
+    vmm_.reset();
+#elif !defined(STRATA_EC_NO_VMM)
     const Vmm& v = vmm();
     if (base_ != nullptr) cudaDeviceSynchronize();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
@@ -516,6 +581,35 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) keep_bytes;
     return false;
+#elif defined(STRATA_EC_HIP_VMM_OPTION)
+    // N4: the VmmRange's own chunk table is the authority (a requested chunk is mapped or not), so a segment
+    // whose chunks are all unmapped is simply no longer backed: the slots past it are gone.
+    const uint64_t g = vmm_granularity();
+    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
+    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
+    if (keep >= mapped_segs_) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    auto refused = [](const char* call, int64_t seg) {
+        return ec_test::refuse_segment_call != nullptr && ec_test::refuse_segment_call(call, seg);
+    };
+    for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
+        const int64_t c0 = i * seg_ / (int64_t) g;
+        const int64_t c1 = (i * seg_ + seg_size_[(size_t) i] + (int64_t) g - 1) / (int64_t) g;
+        for (int64_t c = c1 - 1; c >= c0; --c) {
+            if (refused("unmap", i)) {
+                err = "the driver refused to release an expert-cache segment";
+                live_slots_ = slots_within(mapped_bytes());
+                return false;
+            }
+            if (const VmmChunk h = vmm_->unmap(c)) vmm_chunk_free(h);
+        }
+        mapped_segs_ = i;   // unmapped: its slots are gone
+    }
+    live_slots_ = slots_within(mapped_bytes());
+    return true;
 #else
     const Vmm& v = vmm();
     int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
@@ -557,6 +651,24 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want_bytes;
     return false;
+#elif defined(STRATA_EC_HIP_VMM_OPTION)
+    const uint64_t g = vmm_granularity();
+    int64_t at = mapped_bytes();
+    while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+        const int64_t i = mapped_segs_;
+        const int64_t c0 = i * seg_ / (int64_t) g;
+        const int64_t c1 = (i * seg_ + seg_size_[(size_t) i] + (int64_t) g - 1) / (int64_t) g;
+        // the whole segment first (the elastic K/V's HIP lesson: map every chunk before writing any of it)
+        if (!vmm_->map_range(c0, c1, [] { return (VmmChunk) 0; })) {
+            err = "the driver has no VRAM for another expert-cache segment";
+            live_slots_ = slots_within(mapped_bytes());
+            return false;
+        }
+        at += seg_size_[(size_t) i];
+        ++mapped_segs_;
+    }
+    live_slots_ = slots_within(mapped_bytes());
+    return true;
 #else
     const Vmm& v = vmm();
     int dev = 0;
@@ -588,6 +700,23 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #endif
 }
 
+int64_t ExpertCache::release_to(int64_t floor_bytes, std::string& err) {
+    if (!segmented()) {   // nothing to release from: an unsegmented cache keeps all of it (not an error)
+        return mapped_bytes();
+    }
+    if (floor_bytes < 0) floor_bytes = 0;
+    // the segment size rounds the floor UP, as the shrink does: what the caller asks to keep is the least
+    const int64_t seg = seg_ > 0 ? seg_ : 1;
+    const int64_t keep = (floor_bytes + seg - 1) / seg * seg;
+    if (!shrink(keep, err)) return mapped_bytes();
+    return mapped_bytes();
+}
+
+bool ExpertCache::reacquire(int64_t want_bytes, std::string& err) {
+    if (!segmented()) return true;
+    return grow(want_bytes, err);
+}
+
 #if defined(STRATA_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
     if (bytes <= blocking_staging_bytes_) return true;
@@ -609,6 +738,14 @@ bool g_cache_vmm = false;   // set_vmm
 }  // namespace
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
+
+void ExpertCache::set_hip_expert_vmm(bool enabled) {
+#if defined(STRATA_EC_HIP_VMM_OPTION)
+    g_hip_expert_vmm = enabled;
+#else
+    (void) enabled;   // CUDA has the path already; every other backend has no VMM to put it on
+#endif
+}
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
@@ -646,7 +783,17 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-#if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_EC_HIP_VMM_OPTION)
+    // N4: the HIP path is a runtime choice.  Without the option (or without VMM on this device) the elastic cache
+    // stays off and the cache is one block, exactly as before.
+    if (seg_req_ > 0 && !hip_vmm_usable()) {
+        std::fprintf(stderr, "ExpertCache: --vram-elastic is off%s: %s; the cache is one block\n",
+                     g_hip_expert_vmm ? "" : " (HIP: --hip-expert-vmm is not set)",
+                     g_hip_expert_vmm ? "this GPU or driver offers no virtual memory management"
+                                      : "the option is opt-in");
+        seg_req_ = 0;
+    }
+#elif !defined(STRATA_EC_NO_VMM)
     if (seg_req_ > 0 && !segmented_supported()) {   // a driver without them: one block, the engine starts all the same
         std::fprintf(stderr, "ExpertCache: --vram-elastic is off: the driver or this GPU offers no virtual memory management; "
                              "the cache is one block\n");
@@ -784,17 +931,82 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    layer_lo_.clear();
+    layer_quota_.clear();
 }
 
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
 /// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+/// : with a quota list set, layer `l` owns `[lo_l, lo_l + quota[l])`, `lo_l` the running sum before it.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
     if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (!layer_quota_.empty() && (size_t) layer < layer_quota_.size()) {
+        lo = layer_lo_[(size_t) layer];
+        hi = lo + layer_quota_[(size_t) layer];
+        return;
+    }
     const int64_t q = slots_ / n_layers_;
     lo = layer * q;
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+}
+
+bool ExpertCache::set_layer_quotas(const std::vector<int64_t>& quota, std::string& err) {
+    if (quota.empty()) {   // back to the even split
+        layer_lo_.clear();
+        layer_quota_.clear();
+        return true;
+    }
+    if (n_layers_ <= 0 || (int64_t) quota.size() != n_layers_) {
+        err = "ExpertCache: " + std::to_string(quota.size()) + " layer quotas for " + std::to_string(n_layers_) +
+              " layers";
+        return false;
+    }
+    int64_t sum = 0;
+    for (size_t i = 0; i < quota.size(); ++i) {
+        if (quota[i] < 0) { err = "ExpertCache: layer " + std::to_string(i) + " has a negative quota"; return false; }
+        if (quota[i] > (int64_t) INT32_MAX - sum) { err = "ExpertCache: the layer quotas overflow"; return false; }
+        sum += quota[i];
+    }
+    if (sum != slots_) {
+        // Not less either: a quota list that does not cover the arena would leave VRAM no layer can use.
+        err = "ExpertCache: the layer quotas add up to " + std::to_string(sum) + " slots, not the cache's " +
+              std::to_string(slots_);
+        return false;
+    }
+    std::vector<int64_t> lo(quota.size(), 0);
+    for (size_t i = 1; i < quota.size(); ++i) lo[i] = lo[i - 1] + quota[i - 1];
+    layer_lo_ = std::move(lo);
+    layer_quota_ = quota;
+    // the cursors follow the new ranges; a fill already begun keeps what it admitted
+    if (!layer_next_.empty()) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            int64_t a = 0, b = 0;
+            layer_slot_range(l, a, b);
+            layer_next_[(size_t) l] = (int32_t) a;
+        }
+    }
+    return true;
+}
+
+int64_t ExpertCache::layer_quota(int64_t layer) const {
+    if (layer < 0 || layer >= n_layers_) return 0;
+    if (!layer_quota_.empty()) return layer_quota_[(size_t) layer];
+    const int64_t q = slots_ / n_layers_;
+    return layer == n_layers_ - 1 ? slots_ - layer * q : q;
+}
+
+int64_t ExpertCache::quota_spare() const {
+    if (layer_next_.empty()) return 0;
+    int64_t spare = 0;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        int64_t a = 0, b = 0;
+        layer_slot_range(l, a, b);
+        const int64_t next = layer_next_[(size_t) l];
+        spare += next < b ? b - next : 0;
+    }
+    return spare;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {

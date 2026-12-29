@@ -717,8 +717,32 @@ private:
         std::filesystem::path t = m;
         t += ".tmp";
         {
+#ifndef _WIN32
+            // the .meta sidecar is a persisted slot companion: created exclusively (never a pre-existing file or a
+            // link) at 0640 filtered by umask, so it is never wider than 0640, then fchmod'ed on the descriptor
+            const int fd = ::open(t.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                  static_cast<mode_t>(kSessionFileMode));
+            if (fd < 0) return false;
+            std::FILE* fp = ::fdopen(fd, "wb");
+            if (!fp) {
+                const int e = errno;
+                ::close(fd);
+                ::unlink(t.c_str());
+                errno = e;
+                return false;
+            }
+            std::string mode_error;
+            if (!session_file_set_mode(::fileno(fp), mode_error, "session index file", AT_FDCWD, t.c_str())) {
+                const int e = errno;
+                std::fclose(fp);
+                ::unlink(t.c_str());   // fdopen's stream owns the fd; remove this attempt's own inode
+                errno = e;
+                return false;
+            }
+#else
             std::FILE* fp = std::fopen(t.string().c_str(), "wb");
             if (!fp) return false;
+#endif
             const bool ok = std::fwrite(b.data(), 1, b.size(), fp) == b.size();
             if (std::fclose(fp) != 0 || !ok) { std::error_code ec; std::filesystem::remove(t, ec); return false; }
         }

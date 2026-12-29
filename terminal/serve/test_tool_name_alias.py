@@ -258,6 +258,50 @@ class CollapsedUnderscoreNames(unittest.TestCase):
 
 
 
+def flat(*names):
+    return [{"name": n, "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}} for n in names]
+
+
+def read_as(name, tools, width=0):
+    text = f"<tool_call>\n<function={name}>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+    evs, parser = run_parser(text, tools, width)
+    calls = [e.call.name for e in evs if e.kind == "tool_call"]
+    return calls, text_of(evs), parser
+
+
+class CapitalizedNames(unittest.TestCase):
+    """`<function=Read>` with `read` declared: the call ended the turn as text."""
+
+    def test_other_capitals_are_the_declared_tool(self):
+        for width in (0, 1, 7):
+            calls, text, parser = read_as("Read", flat("read", "shell"), width)
+            self.assertEqual(calls, ["read"], width)
+            self.assertNotIn("<function=", text)
+            self.assertEqual(parser.unread, 0)
+
+    def test_the_loose_opener_does_not_depend_on_the_chunking(self):
+        text = "<tool_call>\n<Read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+        for width in (0, 1, 3):
+            evs, _ = run_parser(text, flat("read"), width)
+            self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["read"], width)
+
+    def test_capitals_and_an_invisible_character_together(self):
+        self.assertEqual(read_as("R\u200bead", flat("read"))[0], ["read"])
+
+    def test_an_exact_name_wins(self):
+        self.assertEqual(read_as("Read", flat("read", "Read"))[0], ["Read"])
+
+    def test_two_tools_differing_only_in_case_are_not_guessed(self):
+        calls, text, parser = read_as("READ", flat("read", "Read"))
+        self.assertEqual(calls, [])
+        self.assertIn("<function=READ>", text)
+
+    def test_an_unknown_name_stays_text(self):
+        calls, text, parser = read_as("Readfile", flat("read"))
+        self.assertEqual(calls, [])
+        self.assertIn("<function=Readfile>", text)
+
+
 class McpPrefixDrift(unittest.TestCase):
     """A client that declares MCP tools as `mcp__server__tool` beside plain tools.  Qwen3.8-Flash-Next carries the
     `mcp__` over to a plain tool (`mcp__web_fetch` for `web_fetch`), drops it from an MCP tool (`files__read_file`), or

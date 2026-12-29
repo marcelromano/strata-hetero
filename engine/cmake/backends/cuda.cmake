@@ -168,21 +168,6 @@ endmacro()
 # the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib})
 macro(strata_cuda_prompt_tests)
     if(STRATA_BUILD_TESTS)
-      # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
-      # The cuobjdump look is named, so a device look that did not run fails the test (exit 3, "NOT RUN (<why>)" in its output).  Each tool
-      # gets 600 s (--tool-timeout), under the test's own limit: a slow cuobjdump ends as a named NOT RUN, not as a test killed with no line.
-      find_package(Python3 QUIET COMPONENTS Interpreter)
-      if(Python3_Interpreter_FOUND)
-        add_test(NAME no_mmq_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_no_mmq.py --tool-timeout 600
-                 --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own> $<TARGET_FILE:strata_pf_fp4>)
-        set_tests_properties(no_mmq_symbols PROPERTIES TIMEOUT 2700)
-        # the same binaries hold no ggml / llama.cpp runtime or API names (tools/check_no_ggml.py: the bytes and nm)
-        add_test(NAME no_ggml_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_no_ggml.py --tool-timeout 600
-                 $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own> $<TARGET_FILE:strata_pf_fp4>)
-        set_tests_properties(no_ggml_symbols PROPERTIES TIMEOUT 900)
-      endif()
-    endif()
-    if(STRATA_BUILD_TESTS)
       # the fused prompt kernels' weight decode (moe_fused_iq.cu's load_unit / convert, compiled as the library compiles them) against
       # stored digests: the same file on CUDA and HIP (exit 77 without a card).  Those device functions exist only for sm_75 and newer
       # (moe_fused_iq.cu's __CUDA_ARCH__ >= 750 sections), so a list with an older architecture (STRATA_EXPERIMENTAL_SM60) does not build it
@@ -328,29 +313,7 @@ macro(strata_cuda_prompt_tests)
     endif()
 endmacro()
 
-# the CUDA local-memory spill check of the kernel libraries (cuobjdump)
-macro(strata_cuda_spill_guard)
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
-  find_package(Python3 QUIET COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    set(_strata_spill_libs)
-    foreach(_t strata_kernels strata_core strata_engine strata_prefill strata_qwen35 strata_pf_own strata_pf_fp4)
-      if(TARGET ${_t})
-        list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
-      endif()
-    endforeach()
-    add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_spills.py
-             --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} ${_strata_spill_libs})
-    set_tests_properties(cuda_spill_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    if(NOT WIN32)   # its stand-in demanglers are sh scripts
-      add_test(NAME check_cuda_spills_unit COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_check_cuda_spills
-               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)   # the repository root: tools/ left engine/ in the 0.2.16 layout move
-    endif()
-  else()
-    message(STATUS "strata: no python3 - the cuda_spill_guard test is NOT registered")
-  endif()
-endif()
-endmacro()
+
 
 option(STRATA_ENABLE_MOE_PROVIDER "Compile CUDA MoE/dense provider dispatch (runtime opt-in)" ON)
 

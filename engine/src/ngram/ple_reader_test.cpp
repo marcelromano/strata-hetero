@@ -629,9 +629,9 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     std::filesystem::remove(path, rm_ec);
 }
 
-// #2281, #7930: gather_batch sends no row hints for a locked table, and keeps them on the threaded path (2048 rows
-// or more) for a table that --ple-io ram touched but could not lock, whose pages can be reclaimed. A plain mapping
-// gets them on both paths. The refused lock runs in a child with RLIMIT_MEMLOCK at 0, soft and hard, because open()
+// , : gather_batch sends no row hints for a locked table, nor for one that --ple-io ram touched but could
+// not lock while its sampled rows are still mapped (STRATA_PLE_HINT_ALWAYS=1 sends them). A plain mapping gets them
+// on both paths. ple_rows_mapped, which decides for the touched table, is checked page by page. The refused lock runs in a child with RLIMIT_MEMLOCK at 0, soft and hard, because open()
 // raises the soft limit to the hard one.
 void row_hints_follow_the_lock(const std::string& dir) {
 #ifdef PLE_HINTS_COUNTED
@@ -655,6 +655,22 @@ void row_hints_follow_the_lock(const std::string& dir) {
                 std::fprintf(stderr, "note: mlock locks nothing here (a sanitizer?), the row hints are not tested\n");
                 return;
             }
+        }
+    }
+    {   // one row a page, on an anonymous mapping: untouched, touched, given back
+        const size_t page = 4096, pages = 8;
+        void* m = ::mmap(nullptr, page * pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(m != MAP_FAILED, "anonymous mapping");
+        if (m != MAP_FAILED) {
+            (void) ::madvise(m, page * pages, MADV_NOHUGEPAGE);
+            uint8_t* d = (uint8_t*) m;
+            const uint32_t all[pages] = {0, 1, 2, 3, 4, 5, 6, 7};
+            const auto mapped = [&] { return k::ple_rows_mapped(d, pages, page, all, pages); };
+            CHECK(!mapped(), "an untouched mapping reads as mapped");
+            for (size_t i = 0; i < pages; ++i) d[i * page] = 1;
+            CHECK(mapped(), "a touched mapping does not read as mapped");
+            CHECK(::madvise(d + 3 * page, page, MADV_DONTNEED) == 0 && !mapped(), "a page given back reads as mapped");
+            ::munmap(m, page * pages);
         }
     }
     const k::PleFormatInfo& fmt = k::ple_format_info(k::PleFormat::IQ4_NL);
@@ -736,8 +752,11 @@ void row_hints_follow_the_lock(const std::string& dir) {
             if (!c.open(path, e, rio)) ::_exit(11);
             if (!lock_is_true(c, vm0)) ::_exit(14);
             if (c.locked()) ::_exit(3);   // CAP_IPC_LOCK locks past the limit: nothing to test
+            ::unsetenv("STRATA_PLE_HINT_ALWAYS");
+            const long quiet = hints(c, large);
+            ::setenv("STRATA_PLE_HINT_ALWAYS", "1", 1);
             const long b = hints(c, large);
-            ::_exit(b < 0 ? 12 : b == 0 ? 13 : 0);
+            ::_exit(quiet < 0 || b < 0 ? 12 : quiet != 0 ? 15 : b == 0 ? 13 : 0);
         }
         int status = 0;
         CHECK(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status), "the refused-lock child did not run");
@@ -745,11 +764,12 @@ void row_hints_follow_the_lock(const std::string& dir) {
         if (code == 3) {
             std::fprintf(stderr, "note: locked with RLIMIT_MEMLOCK at 0 (CAP_IPC_LOCK), a refused lock is not tested\n");
         } else {
-            CHECK(code == 0, "a refused lock: %s", code == 13 ? "gather_batch made no row hints on the threaded path"
+            CHECK(code == 0, "a refused lock: %s", code == 13 ? "STRATA_PLE_HINT_ALWAYS=1 made no row hints"
+                                                  : code == 15 ? "row hints for a table that is still mapped"
                                                   : code == 12 ? "gather_batch failed or gave other values"
                                                   : code == 14 ? "locked() does not say what VmLck says"
                                                                : "the child could not set the limit or open the table");
-            if (code == 0) done += ", some on a table whose lock was refused (threaded path)";
+            if (code == 0) done += ", none on a touched table whose lock was refused (some with STRATA_PLE_HINT_ALWAYS)";
         }
     }
     std::error_code ec;

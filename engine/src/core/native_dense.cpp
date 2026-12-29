@@ -3,6 +3,7 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
+#include "strata/core/q8_0_pack.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -118,66 +119,7 @@ bool hc_q8_name(const std::string& name) {
     return false;
 }
 // S25: the GGUF keeps the inject rows as F32 - quantized here to Q8_0 (ggml's reference rounding) so the Q8_0 read
-// covers every hc projection
-uint16_t half_bits(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
-    uint32_t m = x & 0x7fffffu;
-    if (e <= 0) {                                   // subnormal or zero
-        if (e < -10) return (uint16_t) sign;
-        m |= 0x800000u;
-        const uint32_t shift = (uint32_t) (14 - e);
-        uint32_t h = m >> shift;
-        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
-        if (rem > half || (rem == half && (h & 1u))) ++h;
-        return (uint16_t) (sign | h);
-    }
-    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
-    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
-    const uint32_t rem = m & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
-    return (uint16_t) (sign | h);
-}
-std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
-    std::vector<uint8_t> out((size_t) (n / 32 * 34));
-    for (uint64_t b = 0; b < n / 32; ++b) {
-        float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) amax = (std::max)(amax, std::fabs(x[b * 32 + j]));
-        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-        uint8_t* o = out.data() + b * 34;
-        const uint16_t hb = half_bits(d);
-        std::memcpy(o, &hb, 2);
-        for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(x[b * 32 + j] * id);
-    }
-    return out;
-}
-// A bf16 matrix (the pack file's values) as Q8_0, ggml's reference rounding; the blocks are independent, so a few threads
-std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
-    std::vector<uint8_t> out((size_t) (n / 32 * 34));
-    const uint64_t nb = n / 32;
-    auto work = [&](uint64_t b0, uint64_t b1) {
-        for (uint64_t b = b0; b < b1; ++b) {
-            float v[32], amax = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
-                std::memcpy(&v[j], &u, 4);
-                amax = (std::max)(amax, std::fabs(v[j]));
-            }
-            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-            uint8_t* o = out.data() + b * 34;
-            const uint16_t hb = half_bits(d);
-            std::memcpy(o, &hb, 2);
-            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
-        }
-    };
-    const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
-    std::vector<std::thread> pool;
-    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
-    for (auto& th : pool) th.join();
-    return out;
-}
+// covers every hc projection.  The packing itself lives in q8_0_pack.hpp (host-only, so a CPU test can hold it).
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -248,6 +190,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
+void NativeDense::layer_range(int& lb, int& le) { lb = g_layer_lb; le = g_layer_le; }
 // The byte walk `load` does for the layers [lb, le), without the allocations: the same filters in the same order,
 // reading the GGUF headers and the canonical table without loading weights. A later stage's projections are not
 // on the card when the split search prices that stage. Match the arena plan when enabled, otherwise keep the
@@ -564,7 +507,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
+                    // The label written below is Q8_0, so the payload must BE Q8_0: 34 B per block of 32 values.
+                    // A BF16 row is 2 B/value, which no Q8_0 geometry can equal - so this also proves the bytes
+                    // were CONVERTED and not copied.
+                    if (n % 32 != 0 || ref.elements != (int64_t) n ||
+                        !q8_0_payload(ref.ne0, ref.ne1, q8_0_bytes(ref.ne0, ref.ne1)) ||
+                        (ref.resident && ref.bytes != n * 2)) {
+                        err = "native dense: " + tensor.name + " is not a 2 B/value BF16 row of whole Q8_0 blocks";
+                        return false;
+                    }
                     const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
+                    if (!q8_0_payload(ref.ne0, ref.ne1, q8.size())) {
+                        err = "native dense: " + tensor.name + " Q8_0 conversion produced the wrong size";
+                        return false;
+                    }
                     void* data_ptr = nullptr;
                     DevicePtr data;
                     auto status = alloc_weight(q8.size(), data_ptr, data);
@@ -590,6 +546,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+                // Every payload given the Q8_0 label passes the same arithmetic as 's: 34 B per 32 values.
+                if (tensor.type == 8 && !q8_0_payload(ref.ne0, ref.ne1, bytes)) {
+                    err = "native dense: " + tensor.name + " is labeled Q8_0 but its payload is not 34 B per 32 values";
+                    return false;
+                }
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
@@ -714,6 +675,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
                     const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+                    if (!q8_0_payload(ref.ne0, ref.ne1, bytes)) {
+                        err = "native dense (STRATA_HC_Q8): " + tensor.name +
+                              " is labeled Q8_0 but its payload is not 34 B per 32 values";
+                        return false;
+                    }
                     void* p = nullptr;
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
@@ -746,6 +712,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+                if (!q8_0_payload(ref.ne0, ref.ne1, bytes)) {
+                    err = "native dense (STRATA_HC_Q8): " + name + " is labeled Q8_0 but its payload is not 34 B per 32 values";
+                    return false;
+                }
                 void* p = nullptr;
                 DevicePtr hc_own;
                 if (alloc_weight(bytes, p, hc_own) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }

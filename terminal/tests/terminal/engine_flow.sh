@@ -55,8 +55,8 @@ done
 ls -l "$W/rel28" "$W/rel29"
 
 # an isolated user: HOME, XDG and the settings file are inside $W
-export HOME="$W/home" XDG_DATA_HOME="$W/home/.local/share" XDG_CONFIG_HOME="$W/home/.config" XDG_STATE_HOME="$W/home/.local/state" XDG_CACHE_HOME="$W/home/.cache"
-export STRATA_SETTINGS_FILE="$W/home/app-settings.json"
+export HOME="$W/user-data" XDG_DATA_HOME="$W/user-data/.local/share" XDG_CONFIG_HOME="$W/user-data/.config" XDG_STATE_HOME="$W/user-data/.local/state" XDG_CACHE_HOME="$W/user-data/.cache"
+export STRATA_SETTINGS_FILE="$W/user-data/app-settings.json"
 unset STRATA_NO_ACQUIRE STRATA_COMPONENTS_DIR STRATA_API_KEY STRATA_UPDATE_FEED STRATA_ENGINE_BACKEND STRATA_INSTALL_DIR STRATA_HOME
 mkdir -p "$HOME"
 COMP="$XDG_DATA_HOME/strata/components"

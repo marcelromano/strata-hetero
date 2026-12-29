@@ -3,6 +3,7 @@
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
+#include "q4_warp.hpp"
 #include "q4_qsa_bw.hpp"
 #include "q4_r9700.hpp"
 #include "q4_qsa_r9700.hpp"
@@ -1178,9 +1179,9 @@ __device__ __forceinline__ float q4_tree_qsa_warp_sum_nc(float v) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    return v;
+    // Block-staged: the 128 threads are 4 warps of 32 on CUDA and RDNA and 2 warps of 64 on a wave64 HIP card
+    // (gfx906), so the reduction spans one whole warp and the partials are one per warp (q4_warp.hpp).
+    return q4_warp_sum(v);
 }
 
 __global__ void __launch_bounds__(128)
@@ -1225,9 +1226,9 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
 
     const float mean_sq = mean * mean;
     float sq = q4_tree_qsa_warp_sum_nc(mean_sq);
-    if ((d & 31) == 0) s_part[d >> 5] = sq;
+    if (q4_lane_index() == 0) s_part[q4_warp_index()] = sq;
     __syncthreads();
-    const float tot_sq = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+    const float tot_sq = q4_block_partials_sum<128>(s_part);
     const float inv = rsqrtf(tot_sq * (1.0f / 128.0f) + kEps);
     s_val[d] = inv * mean * ixk_g[d];
     __syncthreads();
@@ -1249,10 +1250,10 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
     for (int h = 0; h < 4; ++h) {
         const float prod = ky * qt[h * 128 + d];
         float dot = q4_tree_qsa_warp_sum_nc(prod);
-        if ((d & 31) == 0) s_part[d >> 5] = dot;
+        if (q4_lane_index() == 0) s_part[q4_warp_index()] = dot;
         __syncthreads();
         if (d == 0) {
-            const float hd_sum = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+            const float hd_sum = q4_block_partials_sum<128>(s_part);
             if (hd_sum > 0.0f) score += hd_sum;
         }
         __syncthreads();

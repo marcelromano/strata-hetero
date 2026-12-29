@@ -16,6 +16,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
+#include "strata/core/expert_names.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cstdint>
@@ -273,20 +274,35 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     std::set<std::string> named;
     size_t n = 0;
     auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
-        named.insert(name);
+        // A fused expert tensor stands in for its two halves: ffn_gate_up_exps for ffn_gate_exps +
+        // ffn_up_exps (llama.cpp's qwen3next/qwen35moe layout, see core/expert_names.hpp).  The table's shape
+        // for each half is [n_embd, n_ff, n_expert]; the fused one is it doubled on dim 1.
+        std::vector<int64_t> fused_shape = shape;
+        const std::string fused = strata::core::fused_gate_up_of(name);
         size_t s = 0;
-        const strata::TensorInfo* t = m.find(name, &s);
+        const strata::TensorInfo* t = fused.empty() ? nullptr : m.find(fused, &s);
+        if (t) {
+            named.insert(fused);
+            fused_shape[1] *= 2;
+        } else {
+            s = 0;
+            t = m.find(name, &s);
+        }
+        named.insert(name);
         if (!t) {
             err = "missing " + name;
             return false;
         }
-        bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        const bool is_fused = t->name == fused;
+        const std::vector<int64_t>& want = is_fused ? fused_shape : shape;
+        bool same = t->shape.size() == want.size();
+        for (size_t i = 0; same && i < want.size(); ++i) same = t->shape[i] == (uint64_t) want[i];
         if (!same) {
-            std::string got, want;
+            std::string got, w;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
-            for (int64_t d : shape) want += (want.empty() ? "" : ", ") + std::to_string(d);
-            err = name + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + want + "]";
+            for (int64_t d : want) w += (w.empty() ? "" : ", ") + std::to_string(d);
+            err = (is_fused ? fused : name) + " is [" + got + "], the " + strata::model_family_title(g.family) +
+                  " layout wants [" + w + "]";
             return false;
         }
         if (!m.in_bounds(*t, s)) {

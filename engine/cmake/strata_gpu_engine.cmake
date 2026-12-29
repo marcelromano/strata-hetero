@@ -121,6 +121,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
+  elseif(STRATA_HIP_GFX906 AND STRATA_HIP_GFX906_ARCHS MATCHES "gfx11")
+    target_sources(strata_kernels PRIVATE
+      src/kernels/hip/hip_unsloth_wmma.cu
+      src/kernels/hip/hip_unsloth_dp4a.cu)
   endif()
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     if(MSVC)
@@ -467,6 +471,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(expert_cache_per_layer_test PRIVATE strata_engine)
     add_test(NAME expert_cache_per_layer_test COMMAND expert_cache_per_layer_test)
     set_tests_properties(expert_cache_per_layer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # : the per-layer quota applied to a real cache (skips without a device; the planner is
+    # expert_quota_test in the CPU preset)
+    add_executable(expert_cache_quota_dev_test tests/core/expert_cache_quota_dev_test.cpp)
+    target_link_libraries(expert_cache_quota_dev_test PRIVATE strata_engine)
+    add_test(NAME expert_cache_quota_dev_test COMMAND expert_cache_quota_dev_test)
+    set_tests_properties(expert_cache_quota_dev_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
     target_link_libraries(expert_cache_segmented_test PRIVATE strata_engine)
     add_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
@@ -539,7 +549,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
-  if(STRATA_ENABLE_HIP)
+  if(STRATA_ENABLE_HIP OR (STRATA_HIP_GFX906 AND STRATA_HIP_GFX906_ARCHS MATCHES "gfx11"))
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
   endif()
@@ -550,14 +560,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
     target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::hipblaslt)
 
     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
@@ -655,10 +665,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
   # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
-  # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
-  # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
-  # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
-  if(NOT STRATA_HIP_GFX906)
+  # strata-q36 wraps on its own.  main() guards every use with STRATA_HAVE_QWEN35, so a build without this block links
+  # and runs the Qwen3.8 family, and `strata --families` says so.
+  # gfx906: off by default (STRATA_Q36_GFX906, engine/CMakeLists.txt), on request.  The wave64 compat layer maps every
+  # cuBLAS entry point this file calls (cublasSgemm, cublasGemmStridedBatchedEx in platform/hip_compat/cublas_v2.h) and
+  # its CUDA warp is a logical 32-lane half of the wavefront, which is the lane contract the q36 kernels are written
+  # to; the parity against strata-q36ref is still owed on the card (PENDENTE_GPU, G2 do estudo de porte)
+  if(NOT STRATA_HIP_GFX906 OR STRATA_Q36_GFX906)
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})

@@ -1110,7 +1110,7 @@ static std::string kernels_dir(const std::string& req) { return req; }
 #endif
 
 #ifndef LING32_VERSION
-#error "LING32_VERSION is a build define: the shared engine version (tools/packaging/ling32/engine_version.py; build_mac.sh passes it)"
+#error "LING32_VERSION is a build define: the shared engine version (the CMake project reads it from engine/CMakeLists.txt)"
 #endif
 #ifndef L32_BUILD_ID
 #define L32_BUILD_ID __DATE__ " " __TIME__

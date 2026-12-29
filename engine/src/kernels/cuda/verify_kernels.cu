@@ -2449,6 +2449,17 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* s
     gdn_deferred_flush_kernel<<<(unsigned)hv, dim3(S, RG), 0, (cudaStream_t)stream>>>(state, deferred, hv);
     check("gdn_deferred_flush");
 }
+#else  // __HIPCC__
+// The deferred GDN path is CUDA-only (its kernels are not built for HIP), but session.cpp / verify.cpp are plain C++
+// and reference these two entry points unconditionally: define them so the HIP link resolves, and fail loudly if a
+// HIP build ever reaches them (init_gdn_deferred must keep the path off there).
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups&, const float*, int, const float*, const float*, const float*,
+        const float*, float, float*, int, int, void*) {
+    std::fprintf(stderr, "gdn_step_norm_groups_deferred: not available in HIP builds\n"); std::abort();
+}
+void gdn_deferred_flush(float*, GdnDeferredHead*, int, void*) {
+    std::fprintf(stderr, "gdn_deferred_flush: not available in HIP builds\n"); std::abort();
+}
 #endif  // !__HIPCC__
 
 
@@ -2806,7 +2817,7 @@ namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
 __device__ __forceinline__ unsigned long long strata_now_ns() {
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
+#if defined(__gfx906__)   // device pass: gfx906's 25 MHz wall clock; gfx1100 (fat build) takes the *10 branch
     t = wall_clock64() * 40ull;
 #elif defined(__HIPCC__)
     t = wall_clock64() * 10ull;
@@ -5529,10 +5540,10 @@ __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
         pdl_wait();
     }
     unsigned long long t;
-#if defined(STRATA_HIP_GFX906)
-    t = wall_clock64() * 40ull;   // gfx906: the wall clock runs at 25 MHz (hipDeviceAttributeWallClockRate) -> ns
+#if defined(__gfx906__)   // device pass: gfx906's wall clock runs at 25 MHz (hipDeviceAttributeWallClockRate) -> ns
+    t = wall_clock64() * 40ull;
 #elif defined(__HIPCC__)
-    t = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12: a constant 100 MHz counter, in ns
+    t = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12 (gfx1100 included): a constant 100 MHz counter, in ns
 #else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
 #endif

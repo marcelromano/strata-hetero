@@ -2,6 +2,7 @@
 #include "q4_batch_bw.hpp"
 #include "q4_qsa_bw.hpp"
 #include "q4_sealkv_bw.hpp"
+#include "q4_warp.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -154,13 +155,12 @@ k_bw_gdn_batch_step_norm(float* const* __restrict__ d_S_tab, const int32_t* __re
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf(static_cast<float>(kS));
         sq_part = oc * oc;
     }
-#pragma unroll
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    sq_part = q4_warp_sum(sq_part);
+    if (q4_lane_index() == 0) wsum[q4_warp_index()] = sq_part;
     __syncthreads();
 
     if (rg == 0) {
-        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float ss = q4_block_partials_sum<kS * kRG>(wsum);
         const float scale = rsqrtf(ss / static_cast<float>(kS) + eps);
         const float zz = z[head * kS + col];
         y[head * kS + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));

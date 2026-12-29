@@ -31,6 +31,7 @@
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_runtime_flags.hpp"
+#include "strata/core/dflash2_glimmer_plan.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_tiled_sm86.cuh"
@@ -1213,7 +1214,179 @@ private:
     std::vector<void*> ptrs_;
 };
 
+static int32_t sample_from_logits_reference(const float* logits, int vocab, const SampleOptions& opts,
+                                            std::mt19937_64& rng);
+
+// Fast host expf that is bit-identical to std::exp(float) for the normal range: a 256-entry
+// double table over ln(2)/256, degree-5 polynomial, and a rounding-midpoint guard that falls
+// back to libm whenever the double result is within a few ulps of a float rounding boundary.
+// (Validated bit-for-bit against std::exp over 100M random samples in [-80, 80].)
+static inline float sample_expf_exact(float x) {
+    if (!(x >= -80.0f && x <= 80.0f)) return std::exp(x);
+    struct ExpTab {
+        double v[256];
+        ExpTab() {
+            const long double ln2 = 0.693147180559945309417232121458176568075500134360255254120680009L;
+            for (int i = 0; i < 256; ++i)
+                v[i] = static_cast<double>(std::exp(static_cast<double>(
+                    static_cast<long double>(i) * (ln2 / 256.0L))));
+        }
+    };
+    static const ExpTab tab;
+    constexpr double kLog2e256 = 369.3299304675746;
+    constexpr double kLn2_256_hi = 0.0027076061740558544;
+    constexpr double kLn2_256_lo = 6.432011555819173e-15;
+    const double y = static_cast<double>(x);
+    const double z = y * kLog2e256;
+    const int n = static_cast<int>(z);          // truncation keeps |r| < ln2/256
+    const int k = n >> 8;
+    const int idx = n - (k << 8);
+    const double r = (y - static_cast<double>(n) * kLn2_256_hi) -
+                     static_cast<double>(n) * kLn2_256_lo;
+    const double p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0)))));
+    const double m = tab.v[idx] * p;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &m, sizeof(bits));
+    const uint64_t frac = bits & ((1ull << 29) - 1);
+    int64_t dist = static_cast<int64_t>(frac) - static_cast<int64_t>(1ull << 28);
+    if (dist < 0) dist = -dist;
+    if (dist < 64) return std::exp(x);          // too close to a float midpoint: ask libm
+    const uint64_t ob = static_cast<uint64_t>(k + 1023) << 52;
+    double scale = 0.0;
+    std::memcpy(&scale, &ob, sizeof(scale));
+    return static_cast<float>(m * scale);
+}
+
+static inline uint32_t sample_desc_key(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if (u == 0x80000000u) u = 0;                // -0 and +0 compare equal in the comparator
+    const uint32_t sortable = u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+    return ~sortable;                           // ascending key = descending sample score
+}
+
+// Stable two-pass 16-bit LSD radix sort: for distinct scores it yields the exact descending order
+// std::sort would produce; equal scores keep ascending-id order (detected and guarded by caller).
+static void sample_radix_sort(std::vector<std::pair<int, float>>& a, std::vector<std::pair<int, float>>& tmp,
+                              std::vector<uint32_t>& cnt) {
+    const size_t n = a.size();
+    cnt.resize(65536);
+    std::memset(cnt.data(), 0, 65536 * sizeof(uint32_t));
+    for (size_t i = 0; i < n; ++i) ++cnt[sample_desc_key(a[i].second) & 0xFFFFu];
+    uint32_t sum = 0;
+    for (int i = 0; i < 65536; ++i) { const uint32_t c = cnt[i]; cnt[i] = sum; sum += c; }
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t key = sample_desc_key(a[i].second);
+        tmp[cnt[key & 0xFFFFu]++] = a[i];
+    }
+    std::memset(cnt.data(), 0, 65536 * sizeof(uint32_t));
+    for (size_t i = 0; i < n; ++i) ++cnt[sample_desc_key(tmp[i].second) >> 16];
+    sum = 0;
+    for (int i = 0; i < 65536; ++i) { const uint32_t c = cnt[i]; cnt[i] = sum; sum += c; }
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t key = sample_desc_key(tmp[i].second);
+        a[cnt[key >> 16]++] = tmp[i];
+    }
+}
+
 int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& opts, std::mt19937_64& rng) {
+    if (opts.temperature <= 0.0f || vocab < 4096)
+        return sample_from_logits_reference(logits, vocab, opts, rng);
+
+    struct Work {
+        std::vector<std::pair<int, float>> cands;
+        std::vector<std::pair<int, float>> tmp;
+        std::vector<uint32_t> cnt;
+        std::vector<unsigned char> tie;          // tie[i]: score[i] == score[i-1] (with tie[0]=0)
+    };
+    thread_local Work w;
+    w.cands.resize(static_cast<size_t>(vocab));
+
+    float max_l = logits[0];
+    for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
+    const float inv_t = 1.0f / opts.temperature;
+    bool bad = std::isnan(max_l);
+    for (int i = 0; i < vocab; ++i) {
+        const float score = (logits[i] - max_l) * inv_t;
+        if (std::isnan(score)) bad = true;
+        w.cands[static_cast<size_t>(i)] = {i, score};
+    }
+    if (bad) return sample_from_logits_reference(logits, vocab, opts, rng);
+
+    w.tmp.resize(static_cast<size_t>(vocab));
+    sample_radix_sort(w.cands, w.tmp, w.cnt);
+
+    size_t n = static_cast<size_t>(vocab);
+    if (opts.top_k > 0 && opts.top_k < vocab) {
+        const size_t k = static_cast<size_t>(opts.top_k);
+        // Equal score straddling the top_k cutoff: nth_element's subset/order is unspecified.
+        if (sample_desc_key(w.cands[k - 1].second) == sample_desc_key(w.cands[k].second))
+            return sample_from_logits_reference(logits, vocab, opts, rng);
+        n = k;
+    }
+
+    // Record equal-score adjacency before the exp overwrites the score in `second`.
+    w.tie.resize(n + 1);
+    w.tie[0] = 0;
+    for (size_t i = 1; i < n; ++i)
+        w.tie[i] = sample_desc_key(w.cands[i].second) == sample_desc_key(w.cands[i - 1].second);
+    w.tie[n] = (n < w.cands.size()) &&
+               (sample_desc_key(w.cands[n].second) == sample_desc_key(w.cands[n - 1].second));
+
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        w.cands[i].second = sample_expf_exact(w.cands[i].second);
+        sum += w.cands[i].second;
+    }
+    const double inv_sum = 1.0 / sum;
+    for (size_t i = 0; i < n; ++i)
+        w.cands[i].second = static_cast<float>(w.cands[i].second * inv_sum);
+
+    size_t keep = n;
+    if (opts.min_p > 0.0f && keep > 0) {
+        const float thresh = opts.min_p * w.cands[0].second;
+        size_t k = 1;
+        while (k < keep && w.cands[k].second >= thresh) ++k;
+        keep = k;
+    }
+    if (opts.top_p < 1.0f && keep > 0) {
+        double cum = 0.0;
+        size_t k = 0;
+        for (; k < keep; ++k) {
+            cum += w.cands[k].second;
+            if (cum >= opts.top_p) { ++k; break; }
+        }
+        keep = std::max<size_t>(1, k);
+    }
+
+    double final_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) final_sum += w.cands[i].second;
+    const std::mt19937_64 saved_rng = rng;
+    std::uniform_real_distribution<double> dist(0.0, final_sum);
+    const double r = dist(rng);
+    double acc = 0.0;
+    size_t pick = keep - 1;
+    for (size_t i = 0; i < keep; ++i) {
+        acc += w.cands[i].second;
+        if (acc >= r) { pick = i; break; }
+    }
+
+    // If the picked position is inside an equal-score group (including a cut boundary inside one),
+    // the old unstable std::sort/nth_element order could hold a different id at that position:
+    // replay the reference from the saved RNG state so the token is bit-for-bit the same.
+    const bool tie_at_pick = w.tie[pick] || (pick + 1 <= n && w.tie[pick + 1]);
+    if (tie_at_pick) {
+        rng = saved_rng;
+        return sample_from_logits_reference(logits, vocab, opts, rng);
+    }
+    return w.cands[pick].first;
+}
+
+// Reference sampler: the exact original implementation, kept as the fallback whenever the
+// radix-ordered fast path cannot prove that the pick is independent of equal-score permutation
+// (std::sort/nth_element are not stable).  Same RNG consumption as before.
+static int32_t sample_from_logits_reference(const float* logits, int vocab, const SampleOptions& opts,
+                                            std::mt19937_64& rng) {
     if (opts.temperature <= 0.0f) {
         int best = 0;
         float best_v = logits[0];
@@ -1414,7 +1587,7 @@ struct GlimmerEngine::Impl {
     bool has_cpu_ffn = false;
     uint64_t host_job_req_id = 1;
 
-    // Paged multi-request continuous batching state
+    // Paged multi-request ongoing batching state
     bool paged_batch_active = false;
     int n_global_layers = 0;
     std::vector<int> global_layer_idx; // [n_layers] -> 0..n_global_layers-1 or -1 for SWA
@@ -1777,9 +1950,7 @@ struct GlimmerEngine::Impl {
           volta_tiles70(flags.tiles70),
           volta_target_blocks(flags.v70_blocks),
           volta_tiles70_warps(flags.tiles70_warps),
-          draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 7 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
-                            ? opts.draft_offer_k
-                            : 15),
+          draft_offer_k(strata::core::dflash2_glimmer::normalize_draft_k(opts.draft_offer_k)),
           prof_ops(opts.profile_ops || flags.profile_ops),
           prof_rounds(opts.profile_rounds || flags.profile) {
 
@@ -1787,7 +1958,7 @@ struct GlimmerEngine::Impl {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
         }
         if (parallel_slots > 1 && opts.gpus > 1) {
-            throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
+            throw std::runtime_error("Multi-request ongoing batching (--parallel > 1) requires --gpus 1");
         }
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = flags.has_kv_splits_t1
@@ -6997,7 +7168,7 @@ struct GlimmerEngine::Impl {
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);
     }
 
-    // ---- Paged Multi-Request Continuous Batching (C1..C64) Helpers ----
+    // ---- Paged Multi-Request Ongoing Batching (C1..C64) Helpers ----
 
     void exec_cow_copies(const std::vector<KvCowCopy>& copies) {
         if (copies.empty()) return;

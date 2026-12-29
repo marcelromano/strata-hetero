@@ -19,8 +19,10 @@
 #include <limits>
 #include <memory>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -71,6 +73,30 @@ inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
 bool ple_prefetch_enabled() { return g_ple_prefetch; }
+
+bool ple_rows_mapped(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+#if defined(__linux__)
+    const int fd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    constexpr size_t kSamples = 64;
+    const size_t step = n > kSamples ? n / kSamples : 1;
+    bool mapped = true;
+    for (size_t i = 0; i < n && mapped; i += step) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        for (uintptr_t page = r0 >> 12, last = (r0 + rb - 1) >> 12; page <= last && mapped; ++page) {
+            uint64_t entry = 0;
+            mapped = ::pread(fd, &entry, sizeof entry, (off_t) (page * sizeof entry)) == (ssize_t) sizeof entry &&
+                     (entry >> 63) != 0;
+        }
+    }
+    ::close(fd);
+    return mapped;
+#else
+    (void) data; (void) n_rows; (void) rb; (void) rows; (void) n;
+    return false;
+#endif
+}
 
 PleConsts ple_artifact_consts() {
     // docs/gguf-dump-shard1.txt, verbatim.  Written once here rather than derived, because `head_offsets` is
@@ -1005,10 +1031,16 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
+    // A table touched at open and still mapped needs no hints, and each costs: on ZFS, WILLNEED reads the row's record
+    // into the ARC even when the page is already mapped (a 512-token prompt took 1.6 s instead of 0.3 s).  A window with
+    // a sampled row reclaimed keeps them ().  STRATA_PLE_HINT_ALWAYS=1 sends them always, as before.
+    const char* hint_env = std::getenv("STRATA_PLE_HINT_ALWAYS");
+    const bool hint_always = hint_env != nullptr && std::atoi(hint_env) != 0;
     auto hint = [&](size_t a, size_t b) {
         // Not `faulted`: the threaded path below sends a table that was touched at open but not locked here for its
         // hints (#7930), and the small-batch path for such a table returns before it.
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
+        if (impl_->faulted && !hint_always && ple_rows_mapped(impl_->data, impl_->n_rows, impl_->rb, rows + a, b - a)) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;

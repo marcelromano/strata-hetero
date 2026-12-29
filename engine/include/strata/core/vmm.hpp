@@ -71,6 +71,20 @@ public:
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
+    /// N4: the whole address range is reserved at `reserved` bytes, and a chunk i holds `chunk_bytes(i)`
+    /// bytes (the granularity, but the last chunk only what the range has left).  A release takes a whole
+    /// number of chunks and can leave the tail short, without unmapping past the range.
+    uint64_t reserved_bytes() const { return reserved_; }
+    uint64_t chunk_bytes(int64_t i) const {
+        if (i < 0 || i >= chunks()) return 0;
+        const uint64_t g = vmm_granularity();
+        const uint64_t left = reserved_ > (uint64_t) i * g ? reserved_ - (uint64_t) i * g : 0;
+        return left < g ? left : g;
+    }
+    /// Records the range reserved by `reserve` (the last chunk may then be shorter than a granule).
+    void set_reserved(uint64_t bytes) { reserved_ = bytes; }
+    /// `unmap(i)` with chunk i's own size (the last chunk of the range may be shorter than a granule).
+    VmmChunk unmap_chunk_bytes(int64_t i);
 
 private:
     bool map_one(int64_t i, VmmChunk h);
@@ -80,6 +94,7 @@ private:
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
+    uint64_t reserved_ = 0;    // the bytes `reserve` was asked for (the last chunk may be shorter than a granule)
 };
 
 template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {

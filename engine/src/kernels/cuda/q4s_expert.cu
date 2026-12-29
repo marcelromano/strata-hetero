@@ -6,7 +6,7 @@
 //      with S_xd present (trunk layers) and absent (MTP.strata, sxd_off < 0) on the decode/verify
 //      and scalar-tiled prefill paths.
 //   2. Zero register spills and zero local-memory arrays (STACK == 0, LOCAL == 0 under
-//      tools/check_cuda_spills.py on all CUDA architectures): no runtime-indexed local arrays,
+//      the CUDA local-memory resource check on all supported architectures): no runtime-indexed local arrays,
 //      no __noinline__ device calls, no restrictive minBlocksPerMultiprocessor caps.
 //   3. 100% CUDA-Graph and HIP-Graph capturable for q4s_fwht128 and q4s_expert_grouped
 //      (zero host sync, zero allocation during launch; q4s_init() called ahead of capture).

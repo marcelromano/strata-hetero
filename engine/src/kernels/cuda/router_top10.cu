@@ -52,6 +52,7 @@
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/nv8211.hpp"
 
 #include <cuda_runtime.h>
@@ -189,6 +190,19 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 
 
 #if defined(STRATA_HIP_GFX906)
+// The one-wavefront router below assumes a 64-lane wavefront: it is launched only on a wave64 gfx906 card.  The
+// gfx1100 code object of the fat build is wave32 and uses the block kernel / the S6 fast kernel instead.
+bool router_wave_ok() {
+    static int ok[64] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906") && p.warpSize == 64) ? 1 : -1;
+    }
+    return ok[dev] > 0;
+}
 // AMD (wave64): the same routing in ONE wavefront per token.  The block-wide kernel above spends its time in
 // barriers - 10 selection passes with two __syncthreads each over 8 logical warps - not in arithmetic (43 us per
 // token on gfx906).  Here every lane holds up to RW_PER probabilities in registers and each pass is a 64-lane
@@ -199,6 +213,7 @@ constexpr int RW_PER = 8;   // n_expert <= 64 * 8
 __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __restrict__ logits, int n_tokens,
                                                                int n_expert, int k, int* __restrict__ ids,
                                                                float* __restrict__ weights) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx906__)
     __shared__ double s_ex[64 * RW_PER];
     __shared__ double s_sum;
     const int t = blockIdx.x;
@@ -214,7 +229,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         mx = fmaxf(mx, lv[j]);
     }
 #pragma unroll
-    for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
+    for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
         const int e = lane + 64 * j;
@@ -246,8 +261,8 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         }
 #pragma unroll
         for (int off = 32; off > 0; off >>= 1) {
-            const float ov = __shfl_xor(bv, off, 64);
-            const int oi = __shfl_xor(bi, off, 64);
+            const float ov = __shfl_xor(bv, off);
+            const int oi = __shfl_xor(bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (bi >= n_expert) break;
@@ -261,6 +276,10 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         for (int i = 0; i < k; ++i)
             weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
     }
+#else
+    // the gfx1100 code object (wave32) never launches this 64-lane kernel (router_wave_ok() is false there)
+    (void) logits; (void) n_tokens; (void) n_expert; (void) k; (void) ids; (void) weights;
+#endif
 }
 #endif  // STRATA_HIP_GFX906
 
@@ -446,8 +465,11 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     {
 #if defined(STRATA_HIP_GFX906)
         // gfx906 (wave64): the one-wavefront kernel below stays the default; the S6 kernel is wave32-shaped and only
-        // runs here on request (STRATA_HIP_ROUTER_FAST=1) until it is measured on this card
-        static const bool old = std::getenv("STRATA_HIP_ROUTER_FAST") == nullptr;
+        // runs there on request (STRATA_HIP_ROUTER_FAST=1) until it is measured on this card.  In the fat build the
+        // wave32 code object (gfx1100) takes S6 by default (STRATA_HIP_ROUTER_OLD=1 keeps the block kernel).
+        static const char* const fast_env = std::getenv("STRATA_HIP_ROUTER_FAST");
+        static const char* const old_env = std::getenv("STRATA_HIP_ROUTER_OLD");
+        const bool old = router_wave_ok() ? fast_env == nullptr : old_env != nullptr;
 #else
         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
 #endif
@@ -480,7 +502,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
 #if defined(STRATA_HIP_GFX906)
-    if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
+    if (n_expert <= 64 * RW_PER && router_wave_ok() && !std::getenv("STRATA_ROUTER_BLOCK")) {
         router_top10_wave_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
         const cudaError_t e = cudaGetLastError();

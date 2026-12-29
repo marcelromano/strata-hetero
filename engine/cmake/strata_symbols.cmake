@@ -1,23 +1,23 @@
 # STRATA_KEEP_SYMBOLS: compile the HOST code with debug information so the release scripts can keep a symbol file
 # (PDB, .debug, dSYM) for every engine they ship.  The symbol files are never part of a package or a release asset
-# (tools/packaging/keep_symbols.py, docs/RELEASING.md); they are what turns a crash address or a minidump from a
+# (release tooling is maintained separately); they are what turns a crash address or a minidump from a
 # user's engine back into a source line.
 #
 # The generated code does not change: debug information is a separate section, and no flag here lowers an
 # optimisation level or defines a macro.  Device code never gets debug flags (nvcc -G and clang's device -g do
-# turn optimisations off); only the host side of a .cu / .hip file does.  tools/packaging/keep_symbols.py check
+# turn optimisations off); only the host side of a .cu / .hip file does.  a release-time code-section comparison
 # compares the code sections (.text, .nv_fatbin on ELF; .text on PE) of a build made with and without it.
 #   MSVC:   /Z7 (the information lives in the .obj files, so parallel cl.exe and nvcc runs never share a .pdb), and the
 #           linker's /DEBUG with /OPT:REF /OPT:ICF given again, because /DEBUG alone turns the default folding off
 #           (that WOULD change the code).  /PDBALTPATH keeps the build folder out of the exe.
 #   icx on Windows: the host pass only, `/clang:-Xarch_host /clang:-g1` (CodeView line tables), and the MSVC linker options above; never /Z7 there (it would reach the device compile).
 #   others: -g on gcc and clang C/C++ files and on nvcc's host compiler; icpx: -Xarch_host -g1; AppleClang: -gline-tables-only; HIP-language files: nothing (a flag there changed the
-#           code).  Each is shown with a same-build-directory control (tools/packaging/keep_symbols.py check) by the release scripts' owners.
+#           code).  Each is shown with a same-build-directory control (a release-time code-section comparison) by the release scripts' owners.
 include_guard(GLOBAL)
 option(STRATA_KEEP_SYMBOLS "compile host code with debug information so a symbol file can be kept per release build (same machine code)" OFF)
 if(STRATA_KEEP_SYMBOLS)
   if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM" AND WIN32)
-    # icx on Windows (the SYCL engine, tools/packaging/build_sycl_windows.py).  Tested before the MSVC branch because icx's cl-style driver sets MSVC too, and /Z7 there would reach
+    # icx on Windows (the Windows SYCL engine).  Tested before the MSVC branch because icx's cl-style driver sets MSVC too, and /Z7 there would reach
     # the SYCL device compile like -g does on Linux (see the icpx branch below).  The host pass only, line tables (CodeView), through the driver's own options:
     # `-Xarch_host -g1` is the Linux icpx recipe; /clang: hands each argument to the clang driver unchanged.  The link options are the MSVC ones: /DEBUG makes the PDB and turns the
     # default reference removal and folding off, so they are given again, and /PDBALTPATH keeps the build folder out of the exe.
@@ -38,7 +38,7 @@ if(STRATA_KEEP_SYMBOLS)
     # only (-g1) is byte-equal
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-Xarch_host -g1>")
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang")
-    # clang -g changes instruction selection a little: line tables only (the Mac release script keeps it only if __text is byte-equal, tools/packaging/mac/build_engine.sh)
+    # clang -g changes instruction selection a little: line tables only (the macOS release build keeps it only if __text is byte-equal)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJCXX>:-gline-tables-only>")
   else()
     # gcc and clang host code, nvcc's host compiler.  No HIP-language flag (see above): a HIP file's host side gets no debug information, the

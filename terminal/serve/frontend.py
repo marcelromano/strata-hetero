@@ -2602,7 +2602,7 @@ class _AliasMap(dict):
             return exact
         cands = self._candidates(name)
         if len(cands) <= 1:
-            return None
+            return self._resolve_case(name)
         targets: set[str] = set()
         for c in cands[1:]:
             if c in self._declared:
@@ -2611,7 +2611,19 @@ class _AliasMap(dict):
                 value = dict.get(self, c, None)
                 if value is not None:
                     targets.add(value)
+        if not targets:                      # invisible characters and other capitals in the same name
+            targets = {t for t in map(self._resolve_case, cands[1:]) if t is not None}
         return next(iter(targets)) if len(targets) == 1 else None
+
+    def _resolve_case(self, name):
+        """A declared name written with other capitals (`Read` for `read`, the habit of another harness) is that tool
+        when it is the only one; two declared names that differ only in case are not guessed.  Plain names only: a
+        namespaced or MCP name (`.`, `__`) with a different server spelling stays unguessed, as do aliases."""
+        if "." in name or "__" in name:
+            return None
+        folded = name.casefold()
+        targets = [d for d in self._declared if d.casefold() == folded]
+        return targets[0] if len(targets) == 1 else None
 
     def get(self, name, default=None):
         resolved = self._resolve_invisible(name)
@@ -2779,7 +2791,8 @@ class OutputParser:
             bare = after[1:].strip().lstrip("=").strip()
             if after[1:].lstrip().startswith(("=", "function")):
                 return "wait"
-            if any(k.startswith(bare) for k in list(self.schemas) + list(self.aliases) if isinstance(k, str)):
+            if any(k.casefold().startswith(bare.casefold())
+                   for k in list(self.schemas) + list(self.aliases) if isinstance(k, str)):
                 return "wait"
         return None
 
@@ -2796,7 +2809,8 @@ class OutputParser:
             if partial and "function=".startswith(partial):
                 return "wait"
             m = re.fullmatch(r"function\s*=\s*([A-Za-z0-9_.\-]*)", partial)
-            if m and any(name.startswith(m.group(1)) for name in self.schemas if isinstance(name, str)):
+            if m and any(name.casefold().startswith(m.group(1).casefold())
+                         for name in self.schemas if isinstance(name, str)):
                 return "wait"
         if after.startswith(PARAM_START):
             gt = after.find(">")

@@ -142,7 +142,7 @@ while True:
                 log.write(f"REFUSED {slot}\n"); log.flush()
             continue
         if log:
-            log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}" + (" sr" if "slot_read=1" in f else "") + "\n"); log.flush()
+            log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}" + (" sr" if "slot_read=1" in f else "") + (" nocache" if "cache_prompt=0" in f else "") + "\n"); log.flush()
         pb = bytes(int(x) & 255 for x in ids)
         mark = b"NFSOLO" if f[0] == "GEN" else b"NFADMIT"
         if mark in pb and mark not in fired:
@@ -587,7 +587,9 @@ class PickSlot(unittest.TestCase):
         v = e.slots_view()
         self.assertEqual(v[0]["state"], "decoding")
         self.assertEqual(v[0]["generated"], 4)
-        self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
+        self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2,
+                                "kv_occupancy": {"occupied_cells": 0, "peak_cells": 0,
+                                                  "limit_cells": None}, "kv_gen": 0})
 
 
 class FakeEngineCase(unittest.TestCase):
@@ -1325,6 +1327,93 @@ class BatchDraftCounters(FakeEngineCase):
         self.start(2)
         last = self.two_chats()
         self.assertFalse(last.get("drafts_offered"))
+
+
+class SlotOptions(FakeEngineCase):
+    """ slot management: /slots has np entries, id_slot pins the slot, cache_prompt:false reaches the engine."""
+
+    def post_chat(self, extra, text="hi"):
+        body = {"messages": [{"role": "user", "content": text}], "max_tokens": 4,
+                "reasoning_effort": "none", **extra}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read().decode())
+
+    def test_slots_lists_np_entries(self):
+        self.start(3)
+        slots = self.get("/slots")
+        self.assertEqual(len(slots), 3)
+        self.assertEqual([s["id"] for s in slots], [0, 1, 2])
+        for slot in slots:
+            for key in ("kv_occupancy", "n_cached_tokens", "has_media", "kv_capacity", "n_prefix_shared"):
+                self.assertIn(key, slot)
+            self.assertEqual(set(slot["kv_occupancy"]),
+                             {"occupied_cells", "peak_cells", "limit_cells"})
+            self.assertEqual(set(slot["kv_capacity"]), {"seq_cells", "seq_exclusive_cells", "known"})
+        props = self.get("/props")
+        self.assertEqual((props["n_slots"], props["total_slots"]), (3, 3))
+        self.assertEqual(props["n_ctx_slot"], props["default_generation_settings"]["n_ctx"])
+        self.assertEqual(props["n_ctx"], props["default_generation_settings"]["n_ctx"])
+
+    def test_np3_slots_expose_occupancy_and_reuse_resets_peak(self):
+        self.start(3)
+        self.assertEqual(self.post_chat({"id_slot": 0}, text="LONGREPLY " + "a" * 300)[0], 200)
+        slots = self.get("/slots")
+        self.assertEqual(len(slots), 3)
+        first = slots[0]["kv_occupancy"]
+        self.assertGreater(first["occupied_cells"], 0)
+        self.assertGreaterEqual(first["peak_cells"], first["occupied_cells"])
+        for slot in slots[1:]:
+            self.assertEqual(slot["kv_occupancy"],
+                             {"occupied_cells": 0, "peak_cells": 0, "limit_cells": None})
+        self.assertEqual(self.post_chat({"id_slot": 0}, text="LONGREPLY short")[0], 200)
+        again = self.get("/slots")[0]["kv_occupancy"]
+        self.assertLess(again["peak_cells"], first["peak_cells"])
+        self.assertGreater(again["occupied_cells"], 0)
+
+    def test_id_slot_pins_the_slot_through_the_batch_path(self):
+        self.start(2)
+        code, out = self.post_chat({"id_slot": 1})
+        self.assertEqual(code, 200, out)
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("BGEN 1 ") for line in lines), lines)
+        self.assertFalse(any(line.startswith("GEN ") for line in lines), lines)
+
+    def test_aborted_prefill_leaves_no_false_occupancy(self):
+        """ (): a prefill aborted/refused before the engine confirms it (no BT/BDONE) must not
+        leave the whole prompt advertised as occupied cells or peak."""
+        self.start(2)
+        self.engine.SLOT_PARK_S = 0.05
+        code, out = self.post_chat({"id_slot": 0}, text="BUSYALL hello")
+        self.assertEqual(code, 503, out)
+        slots = self.get("/slots")
+        self.assertEqual(slots[0]["kv_occupancy"],
+                         {"occupied_cells": 0, "peak_cells": 0, "limit_cells": None})
+
+    def test_id_slot_out_of_range_is_a_400(self):
+        self.start(2)
+        code, out = self.post_chat({"id_slot": 2})
+        self.assertEqual(code, 400, out)
+        self.assertIn("id_slot", out["error"]["message"])
+        self.assertFalse(self.log.exists() and self.log.read_text())
+
+    def test_cache_prompt_false_is_sent_to_the_engine(self):
+        self.start(2)
+        code, out = self.post_chat({"cache_prompt": False, "id_slot": 0})
+        self.assertEqual(code, 200, out)
+        lines = self.log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("BGEN 0 ") and line.endswith(" nocache") for line in lines), lines)
+
+    def test_cache_prompt_must_be_a_boolean(self):
+        self.start(2)
+        code, out = self.post_chat({"cache_prompt": "no"})
+        self.assertEqual(code, 400, out)
+        self.assertIn("cache_prompt", out["error"]["message"])
 
 
 class EngineOwnedDefaults(unittest.TestCase):

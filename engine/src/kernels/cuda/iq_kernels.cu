@@ -6777,9 +6777,11 @@ __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1*
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
     }
-#if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__)
+    __trap();   // a 64-lane wavefront: mode 1 runs only on the gfx906 (wave64) code object of the fat build
+#elif defined(__HIPCC__)
 #pragma unroll
-    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o);
 #else
     __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
 #endif
@@ -6841,6 +6843,7 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
     if constexpr (MODE == 1) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx906__)
         const int lane = threadIdx.x & 63, row = blockIdx.x * 4 + (threadIdx.x >> 6);
         if (row >= nrow) return;
         const uint8_t* wr = wrow(row);
@@ -6848,6 +6851,9 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
             const float v = row_dot64<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
             if (lane == 0) put(row, e, v);
         }
+#else
+        // the gfx1100 code object (wave32) never selects mode 1 (exp_mode()'s 64-lane layout)
+#endif
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int row0 = blockIdx.x * 32 + warp;
@@ -6890,6 +6896,7 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int nrow = (int) L.n_embd;
     if constexpr (MODE == 1) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx906__)
         const int lane = threadIdx.x & 63, r = blockIdx.x * 4 + (threadIdx.x >> 6);
         if (r >= nrow) return;
         const uint8_t* wr = blob + L.down_off + (size_t) r * L.d_row;
@@ -6897,6 +6904,9 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
             const float v = row_dot64<TD>(wr, hq + (size_t) e * hb, nb, lane);
             if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
         }
+#else
+        // the gfx1100 code object (wave32) never selects mode 1 (exp_mode()'s 64-lane layout)
+#endif
     } else if constexpr (MODE == 4) {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
         const int r0 = blockIdx.x * 32 + warp;
@@ -8622,17 +8632,34 @@ bool gfx1151_exp8(int dev) {
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
+#if defined(STRATA_HIP_GFX906)
+    // Fat build (gfx906;gfx1100): mode 7 is gfx906's (wave64) default; the gfx1100 code object (wave32) takes the
+    // 32-lane-safe fallback (mode 2, R2).  Decided per device (ordinal), so both cards can share a process; the
+    // 64-lane mode 1 is never handed out on a wave32 device (even with STRATA_EXP_MODE=1).
+    const int want = g_exp_mode >= 0 ? g_exp_mode : m;
+    static int dev_ok[64];   // 0 unknown, 1 gfx906 wave64, -1 other
+    int dev = 0;
+    const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64;
+    if (have_dev && dev_ok[dev] == 0) {
+        cudaDeviceProp p{};
+        dev_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906") && p.warpSize == 64) ? 1 : -1;
+    }
+    const bool g906 = have_dev && dev_ok[dev] > 0;
+    if (want >= 0) return (want == 1 && !g906) ? kExpFallback : want;   // a 64-lane layout on a wave32 device
+    if (!have_dev) return kExpModeDefault;
+    if (strata::core::gfx11_wmma_exact_active_for(dev)) return 8;       // gfx1100 selector: fused layout reaches the WMMA MoE kernels
+    return g906 ? kExpModeDefault : kExpFallback;
+#else
     if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
-#if defined(STRATA_HIP_GFX906)
-    return kExpModeDefault;
-#else
     // Mode 8 keeps the grid and the group's activations in shared memory with SwiGLU + q8_1 fused.  Volta can opt in;
     // GB10 takes it with the sm_121 defaults (IQ3_S, fixed 512-token MTP workload, 8 balanced pairs: decode +11.7%
     // paired median, 6/8 wins, identical output).  Every other CUDA card keeps the CUDA layout.
     static int per_dev[64];   // 0 unknown, else mode + 1
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return kExpModeDefault;
+    if (strata::core::gfx11_wmma_exact_active_for(dev)) return 8;   // gfx1100 selector: fused layout reaches the WMMA MoE kernels
     if (!per_dev[dev] && (gfx1151_exp8(dev) || strata::core::rdna23_active_for(dev) || strata::core::r9700_q4_active())) per_dev[dev] = 1 + 8;
     if (!per_dev[dev]) {
         int major = 0, minor = 0;
@@ -9166,6 +9193,10 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #include "moe_tc_kq_w64.cuh"
 #endif
 
+#if defined(__HIPCC__)
+constexpr int kR97MoeActPad = 264;
+#endif
+
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 // ============================================================================
 // gfx1201 Wave32 16x16x16 INT8 WMMA Grouped IQ3_S MoE (up to 16 tokens/expert in ONE weight pass!)
@@ -9181,8 +9212,6 @@ __device__ __forceinline__ r97_moe_i32x8_t r97_moe_wmma_s8(r97_moe_i8x8_t a, r97
 #else
 #define R97_MOE_HAS_WMMA 0
 #endif
-
-constexpr int kR97MoeActPad = 264;
 
 template<int MIN_CNT = 1, int MAX_CNT = 99999>
 __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
@@ -9479,6 +9508,9 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
     (void)grp_ptr; (void)grp_start; (void)n_groups; (void)ent_dst; (void)hq; (void)L; (void)out;
 #endif
 }
+#endif
+
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
 #include "moe_wmma_kq_exact_hip.cuh"
 #endif
 
@@ -9740,15 +9772,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
-        } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
+        } else if (strata::core::gfx11_wmma_moe_gu_branch(strata::core::kqp_amd_dec()) && L.n_embd == 2048 &&
                    (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
         // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU + 0-ULP INT8 WMMA for hot buckets (cnt >= min_cnt).
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
         const int raw_min = strata::core::kqp_amd_wmma_moe_min();
         const int wmma_min = raw_min <= 1 ? 1 : raw_min == 2 ? 2 : raw_min == 3 ? 3 : raw_min <= 4 ? 4 : raw_min <= 6 ? 6 : 8;
-        const bool use_wmma_gu = strata::core::kqp_amd_wmma_moe() && L.had_block == 0 && L.tail_off == 0 &&
-                                 kqp_hip_wmma_moe_type_ok(L.gu_type) && cap_entries >= wmma_min;
+        const bool use_wmma_gu = strata::core::gfx11_wmma_moe_kernel_selected(
+            strata::core::kqp_amd_wmma_moe(), L.had_block == 0 && L.tail_off == 0,
+            kqp_hip_wmma_moe_type_ok(L.gu_type), cap_entries, wmma_min);
         if (use_wmma_gu) {
             auto launch_cold_gu = [&](auto tag) {
                 constexpr int TG_C = decltype(tag)::value;
@@ -10107,11 +10140,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else {
         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
         const bool kqp_sub8 = strata::core::kqp_amd_dec() && L.n_ff == 512;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
         const int raw_min_d = strata::core::kqp_amd_wmma_moe_min();
         const int wmma_min_d = raw_min_d <= 1 ? 1 : raw_min_d == 2 ? 2 : raw_min_d == 3 ? 3 : raw_min_d <= 4 ? 4 : raw_min_d <= 6 ? 6 : 8;
-        const bool use_wmma_dn = strata::core::kqp_amd_wmma_moe() && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0 &&
-                                 kqp_hip_wmma_moe_type_ok(L.d_type) && cap_entries >= wmma_min_d;
+        const bool use_wmma_dn = strata::core::gfx11_wmma_moe_kernel_selected(
+            strata::core::kqp_amd_wmma_moe(), L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0,
+            kqp_hip_wmma_moe_type_ok(L.d_type), cap_entries, wmma_min_d);
         if (use_wmma_dn) {
             auto launch_cold_dn = [&](auto tag) {
                 constexpr int TD_C = decltype(tag)::value;
@@ -10217,7 +10251,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
 #undef STRATA_DOWN_LDS_IQ
 #undef STRATA_DOWN_LDS_PDL_S8
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED && STRATA_WMMA_KERNELS_ARCH_BUILT
         }
 #endif
         }

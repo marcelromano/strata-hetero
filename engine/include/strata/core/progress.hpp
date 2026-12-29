@@ -75,4 +75,30 @@ inline void progress_allow(int64_t seconds) {
     progress_beat();
 }
 
+///   (opt-in via STRATA_WATCHDOG_SESSION_IO_FIX=1): the watchdog's decision as one atomic
+/// snapshot.  Re-reading busy/beats/allowance immediately before ending the engine avoids aborting one
+/// whose BusyScope already returned to "idle" (or whose next block beat landed) while the tick was
+/// printing, and makes the abort line and stall_report describe the same instant.
+struct WatchdogDecision {
+    bool abort = false;
+    uint64_t beats = 0;
+    uint64_t ticks = 0;
+    int64_t elapsed_s = 0;
+    const char* where = "idle";
+    int64_t detail = -1;
+};
+
+inline WatchdogDecision watchdog_check(const Progress& p, uint64_t last_beats, int64_t elapsed_s, int64_t now_ms) {
+    WatchdogDecision d;
+    d.beats = p.beats.load();
+    d.ticks = p.ticks.load();
+    if (p.busy.load() && d.beats == last_beats && now_ms >= p.allow_until_ms.load()) {
+        d.abort = true;
+        d.elapsed_s = elapsed_s;
+        d.where = p.where.load();
+        d.detail = p.detail.load();
+    }
+    return d;
+}
+
 }  // namespace strata::core

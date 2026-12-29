@@ -8,13 +8,15 @@
 //                EXACT means the same greedy answers and golden top-1 / KL inside the band (docs/AMD_HIP.md lists what differs).
 #pragma once
 
+#include "strata/core/rdna23_fatbin_select.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
+#if (defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906))
 #include <cuda_runtime.h>
 #endif
 
@@ -62,8 +64,60 @@ inline std::atomic<bool>& rdna23_cpu_gate() noexcept {
     return gate;
 }
 
+// STRATA_RDNA23_FATBIN=1: the opt-in selector for the gfx906;gfx1100 HIP fatbin
+// (strata/core/rdna23_fatbin_select.hpp).  Default OFF; true only on a compiled
+// gfx1100 device.  Not used by CUDA or by a native (non-fatbin) HIP build.
+inline bool rdna23_fatbin_requested() noexcept {
+    return rdna23_fatbin_flag_enabled(std::getenv("STRATA_RDNA23_FATBIN"));
+}
+
+inline const char* rdna23_fatbin_compiled_archs() noexcept {
+#if defined(STRATA_HIP_GFX906_ARCHS)
+    return STRATA_HIP_GFX906_ARCHS;
+#else
+    return "";
+#endif
+}
+
+inline bool rdna23_fatbin_active_for(int dev) noexcept {
+#if defined(STRATA_HIP_GFX906)
+    if (!rdna23_fatbin_requested() || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64] = {};   // 0 unknown, 1 no, 2 yes
+    const int st = cached[dev].load(std::memory_order_acquire);
+    if (st != 0) return st == 2;
+    cudaDeviceProp p{};
+    bool ok = false;
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        ok = rdna23_fatbin_select(std::getenv("STRATA_RDNA23_FATBIN"), true,
+                                  p.gcnArchName, rdna23_fatbin_compiled_archs());
+    } else {
+        (void) cudaGetLastError();
+    }
+    cached[dev].store(ok ? 2 : 1, std::memory_order_release);
+    return ok;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+inline bool rdna23_fatbin_active() noexcept {
+#if defined(STRATA_HIP_GFX906)
+    if (!rdna23_fatbin_requested()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return rdna23_fatbin_active_for(dev);
+#else
+    return false;
+#endif
+}
+
 inline bool rdna23_cpu_active() noexcept {
-    return rdna23_enabled() && rdna23_cpu_gate().load(std::memory_order_acquire);
+    return (rdna23_enabled() || rdna23_fatbin_active()) &&
+           rdna23_cpu_gate().load(std::memory_order_acquire);
 }
 
 // The runtime reports no model name (an empty or the generic "AMD Radeon" / "AMD Radeon Graphics" name): only then does the PCI device ID stand
@@ -261,6 +315,46 @@ inline bool rdna23_rx7900xt() noexcept { return rdna23_is_navi31(rdna23_active_c
 inline bool rdna23_rx6700xt() noexcept { return rdna23_is_navi22(rdna23_active_card()); }
 
 inline void rdna23_warn_non_amd(int) noexcept {}
+
+#elif defined(STRATA_HIP_GFX906)
+
+// gfx906;gfx1100 fatbin: the RDNA23/q4_opt preset is opt-in through
+// STRATA_RDNA23_FATBIN=1 and only on a gfx1100 device (gfx906 is refused).
+inline Rdna23Card rdna23_device_card(int dev) noexcept {
+    if (rdna23_fatbin_active_for(dev)) return Rdna23Card::Rx7900Xt;
+    if (!rdna23_enabled()) return Rdna23Card::None;
+    static std::atomic<bool> refused_once{false};
+    if (!refused_once.exchange(true, std::memory_order_acq_rel)) {
+        std::fprintf(stderr,
+                     "strata rdna23: STRATA_RDNA23=1 refused on device %d "
+                     "(the gfx906 fatbin takes the RDNA23 preset on gfx1100 only, with STRATA_RDNA23_FATBIN=1)\n",
+                     dev);
+    }
+    return Rdna23Card::None;
+}
+
+inline Rdna23Card rdna23_active_card() noexcept {
+    // Both switches off (the default) returns before any HIP runtime query, so
+    // the gfx906 path stays free of cudaGetDevice()/cudaGetDeviceProperties().
+    if (!rdna23_fatbin_requested() && !rdna23_enabled()) return Rdna23Card::None;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    return rdna23_device_card(dev);
+}
+
+inline bool rdna23_active_for(int dev) noexcept {
+    if (rdna23_fatbin_active_for(dev)) return true;
+    return rdna23_enabled() && rdna23_device_card(dev) != Rdna23Card::None;
+}
+
+inline bool rdna23_active() noexcept { return rdna23_active_card() != Rdna23Card::None; }
+inline bool rdna23_rx7900xt() noexcept { return rdna23_is_navi31(rdna23_active_card()); }
+inline bool rdna23_rx6700xt() noexcept { return rdna23_is_navi22(rdna23_active_card()); }
+
+inline void rdna23_warn_non_amd(int dev) noexcept { (void) rdna23_device_card(dev); }
 
 #else
 

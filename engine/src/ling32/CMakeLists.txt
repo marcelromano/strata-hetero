@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 3.24)
 project(strata_ling32 LANGUAGES C CXX)
 
 # The ONE version: the shared engine project version (`project(strata VERSION x.y.z` in engine/CMakeLists.txt, the line strata-engine, Inkling and Hy4 take theirs from).  The program prints it
-# (`strata-ling32 --version`) through the define LING32_VERSION; nothing in the sources carries a literal, and the packaging scripts read the same line (tools/packaging/ling32/engine_version.py).
+# (`strata-ling32 --version`) through the define LING32_VERSION; nothing in the sources carries a literal, and the build reads the same line.
 set(LING32_VERSION "" CACHE STRING "override of the engine version (empty: read engine/CMakeLists.txt)")
 if(NOT LING32_VERSION)
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../CMakeLists.txt" _shared_cmake)

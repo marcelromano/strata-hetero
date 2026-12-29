@@ -14,6 +14,8 @@
 #define cublasSetStream hipblasSetStream
 #define cublasSgemm hipblasSgemm
 #define cublasGemmEx hipblasGemmEx
+// the Qwen3.6 engine's prompt attention (src/qwen35/q36_engine.cu: scores = Q K^T and out = P V, Foperation6 in, FP32 out)
+#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT

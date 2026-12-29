@@ -33,9 +33,9 @@ class ArchNote(unittest.TestCase):
 
     # The real 0.1.62 Linux packages (UPLOAD2 of 0.2.16) write "archs" as ONE string.  It used to be walked character by character, and
     # p1004 (sm_60) was told "this engine was built for sm_0, sm_1, sm_2, sm_5, sm_6, sm_7, sm_8, sm_9".
-    CUDA12 = json.loads('{"version": "0.1.62", "source": "tools/packaging/build_cuda_linux.sh", "archs": "60;61;70;75;80;86;120;89", '
+    CUDA12 = json.loads('{"version": "0.1.62", "source": "strata-hetero CUDA source build", "archs": "60;61;70;75;80;86;120;89", '
                         '"cuda": "12.9", "portable": true, "vision_archs": "60;61;70;75;80;86;120;89"}')
-    CUDA13 = json.loads('{"version": "0.1.62", "source": "tools/packaging/build_cuda_linux.sh", "archs": "75;86;89;120", '
+    CUDA13 = json.loads('{"version": "0.1.62", "source": "strata-hetero CUDA source build", "archs": "75;86;89;120", '
                         '"cuda": "13.0", "portable": true, "vision_archs": "75;86;89;120"}')
 
     def test_the_real_cuda12_build_json_covers_a_pascal_card(self):

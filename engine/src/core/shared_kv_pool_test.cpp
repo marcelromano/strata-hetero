@@ -46,6 +46,21 @@ int main() {
     int64_t actA = 0, actB = 0;
     std::string err;
 
+    {
+        SharedKvPageCore stage;
+        stage.init(4, 4);
+        std::vector<int32_t> original(4, -1), slot(4, -1);
+        int64_t original_pages = 0, slot_pages = 0, shares = 0;
+        check(stage.prepare_write(original.data(), 4, original_pages, 0, 8, err).ok &&
+              stage.share_prefix(original.data(), 4, slot.data(), 4, slot_pages, 8, shares, err),
+              "file restore starts from two fully shared pages");
+        const auto r = stage.prepare_write(slot.data(), 4, slot_pages, 0, 8, err, /*preserve_pages=*/true);
+        check(r.ok && r.cow_copies.size() == 2 &&
+              r.cow_copies[0].src == original[0] && r.cow_copies[0].dst == slot[0] &&
+              r.cow_copies[1].src == original[1] && r.cow_copies[1].dst == slot[1],
+              "file restore preserves full shared pages until all stages are ready");
+    }
+
     // BGEN reads into main first. A continuing non-CoW request also needs
     // a disjoint slot copy. Check the preflight against the real allocator.
     for (int tokens : {128, 129, 192}) {
@@ -531,6 +546,66 @@ int main() {
               "deferred MTP: remove speculative rows while retaining each first saved commit row");
     }
 
+    {
+        // Per-slot usage accessor: shared CoW pages are held logically but not owned exclusively,
+        // and the arena counts each physical page once.
+        SharedKvPageCore arena;
+        arena.init(8, 4);
+        std::vector<int32_t> ptA(8, -1), ptB(8, -1);
+        int64_t a = 0, b = 0, shared = 0;
+        std::string why;
+        check(arena.prepare_write(ptA.data(), 8, a, 0, 12, why).ok, "usage: slot A writes 3 pages");
+        check(arena.share_prefix(ptA.data(), 8, ptB.data(), 8, b, 12, shared, why),
+              "usage: slot B shares A's prefix");
+        const SharedKvSlotUsage ua = shared_kv_slot_usage_from_core(arena, ptA.data(), a);
+        const SharedKvSlotUsage ub = shared_kv_slot_usage_from_core(arena, ptB.data(), b);
+        check(ua.held_pages == 3 && ua.exclusive_pages == 0 && ub.held_pages == 3 && ub.exclusive_pages == 0,
+              "usage: CoW slots hold 3 logical pages but own none exclusively");
+        check(ua.used_pages == 3 && ua.total_pages == 8 && ua.page_size == 4 && ua.peak_used_pages == 3,
+              "usage: arena reports 3 physical used pages once (no CoW duplication)");
+        arena.release_from(ptA.data(), a, 0);
+        check(shared_kv_slot_usage_from_core(arena, ptA.data(), a).used_pages == 3,
+              "usage: releasing A keeps B's shared physical pages");
+        const SharedKvSlotUsage ub_after = shared_kv_slot_usage_from_core(arena, ptB.data(), b);
+        check(ub_after.held_pages == 3 && ub_after.exclusive_pages == 3,
+              "usage: releasing A makes B's three shared pages exclusive to B");
+        arena.release_from(ptB.data(), b, 0);
+        check(arena.used_pages == 0, "usage: releasing B returns the shared pages to the arena");
+    }
+    {
+        // Exact fractional ownership: a disjoint pair sharing 6 pages and a trio sharing 6 pages
+        // (page_size 2 -> 12 cells per group, 24 cells total) charges each reference 1/refcount.
+        SharedKvPageCore arena;
+        arena.init(24, 2);
+        std::vector<std::vector<int32_t>> pts(5, std::vector<int32_t>(24, -1));
+        int64_t act[5] = {0, 0, 0, 0, 0};
+        int64_t shared = 0;
+        std::string why;
+        check(arena.prepare_write(pts[0].data(), 24, act[0], 0, 12, why).ok &&
+              arena.share_prefix(pts[0].data(), 24, pts[1].data(), 24, act[1], 12, shared, why),
+              "owned: pair shares 6 pages (12 cells)");
+        check(arena.prepare_write(pts[2].data(), 24, act[2], 0, 12, why).ok &&
+              arena.share_prefix(pts[2].data(), 24, pts[3].data(), 24, act[3], 12, shared, why) &&
+              arena.share_prefix(pts[2].data(), 24, pts[4].data(), 24, act[4], 12, shared, why),
+              "owned: disjoint trio shares 6 pages (12 cells)");
+        check(arena.used_pages == 12, "owned: pair + trio use 12 physical pages (24 cells)");
+        SharedKvSlotUsage u[5];
+        for (int i = 0; i < 5; ++i) u[i] = shared_kv_slot_usage_from_core(arena, pts[i].data(), act[i]);
+        auto cells = [](const SharedKvSlotUsage& x) {
+            return (x.owned_micro_pages * x.page_size + 500000) / 1000000;
+        };
+        const int64_t pair_micro = u[0].owned_micro_pages + u[1].owned_micro_pages;
+        const int64_t trio_micro = u[2].owned_micro_pages + u[3].owned_micro_pages + u[4].owned_micro_pages;
+        check(pair_micro == 6000000 && cells(u[0]) == 6 && cells(u[1]) == 6 &&
+              cells(u[0]) + cells(u[1]) == 12,
+              "owned: pair gets 3.0 pages (6 cells) each, pair sum 12");
+        check(trio_micro >= 5999990 && trio_micro <= 6000000 &&
+              cells(u[2]) == 4 && cells(u[3]) == 4 && cells(u[4]) == 4 &&
+              cells(u[2]) + cells(u[3]) + cells(u[4]) == 12,
+              "owned: trio gets 2.0 pages (4 cells) each, trio sum 12");
+        check(cells(u[0]) + cells(u[1]) + cells(u[2]) + cells(u[3]) + cells(u[4]) == 24,
+              "owned: arena total closes at 24 cells for pair + trio");
+    }
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

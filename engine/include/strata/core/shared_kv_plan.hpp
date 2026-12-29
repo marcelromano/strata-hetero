@@ -36,6 +36,20 @@ struct SharedKvCopyRun {
     int64_t count = 0;
 };
 
+/// Per-slot snapshot of a paged KV binding plus its arena counters (all page units).
+struct SharedKvSlotUsage {
+    int64_t held_pages = 0;
+    int64_t exclusive_pages = 0;
+    /// Fraction of physical pages owned by this slot in micro-pages: sum over its logical pages
+    /// [0, held_pages) of 1e6 / refcount(phys).  Summed over all slots sharing a physical page the
+    /// fractions close to 1e6 exactly in expectation, so the arena total is preserved for any CoW graph.
+    int64_t owned_micro_pages = 0;
+    int64_t used_pages = 0;
+    int64_t peak_used_pages = 0;
+    int64_t total_pages = 0;
+    int64_t page_size = 4;
+};
+
 /// Pure-CPU refcounted physical page allocator (caller holds external mutex if shared across threads).
 struct SharedKvPageCore {
     int64_t total_pages = 0;
@@ -99,6 +113,20 @@ struct SharedKvPageCore {
         return owned;
     }
 
+    /// Exact fractional ownership in micro-pages: each mapped logical page contributes
+    /// 1e6 / refcount(phys), independent of which other slots reference that physical page.
+    int64_t owned_micro_pages(const int32_t* host_pt, int64_t active_pages) const {
+        if (host_pt == nullptr || active_pages <= 0) return 0;
+        int64_t micro = 0;
+        for (int64_t p = 0; p < active_pages; ++p) {
+            const int32_t phys = host_pt[p];
+            if (phys < 0 || (size_t) phys >= refcount.size()) continue;
+            const uint32_t rc = refcount[(size_t) phys];
+            if (rc > 0) micro += 1000000 / (int64_t) rc;
+        }
+        return micro;
+    }
+
     void release_from(int32_t* host_pt, int64_t& active_pages, int64_t first_logical_page) {
         if (host_pt == nullptr) return;
         if (first_logical_page < 0) first_logical_page = 0;
@@ -122,7 +150,7 @@ struct SharedKvPageCore {
 
     /// Atomic prepare_write: verifies sufficient free pages up front before mutating refcounts or host_pt.
     SharedKvPrepareResult prepare_write(int32_t* host_pt, int64_t max_pages, int64_t& active_pages,
-                                        int64_t pos0, int64_t n_tokens, std::string& err) {
+                                        int64_t pos0, int64_t n_tokens, std::string& err, bool preserve_pages = false) {
         SharedKvPrepareResult res{};
         res.dirty_lo = max_pages;
         res.dirty_hi = -1;
@@ -155,6 +183,8 @@ struct SharedKvPageCore {
                   "; increase STRATA_SHARED_KV_CELLS)";
             return res;
         }
+        // A file restore stages admission across devices before replacing the old contents.
+        if (preserve_pages) res.cow_copies.reserve((size_t) need_alloc);
         for (int64_t p = p0; p <= p1; ++p) {
             const int32_t old_phys = host_pt[p];
             if (old_phys >= 0 && refcount[(size_t) old_phys] == 1u) continue;
@@ -167,7 +197,7 @@ struct SharedKvPageCore {
             if (old_phys >= 0) {
                 const bool partial_head = (p == p0) && ((pos0 % page_size) != 0);
                 const bool partial_tail = (p == p1) && (((pos0 + n_tokens) % page_size) != 0);
-                if (partial_head || partial_tail) {
+                if (preserve_pages || partial_head || partial_tail) {
                     res.cow_copies.push_back({old_phys, new_phys});
                     ++cow_page_copies;
                 }
@@ -242,6 +272,20 @@ struct SharedKvPageCore {
         return true;
     }
 };
+
+/// Pure snapshot helper (caller holds the arena mutex when the core is shared across threads).
+inline SharedKvSlotUsage shared_kv_slot_usage_from_core(const SharedKvPageCore& core, const int32_t* host_pt,
+                                                        int64_t active_pages) {
+    SharedKvSlotUsage u;
+    u.held_pages = active_pages > 0 ? active_pages : 0;
+    u.exclusive_pages = core.exclusive_pages(host_pt, u.held_pages);
+    u.owned_micro_pages = core.owned_micro_pages(host_pt, u.held_pages);
+    u.used_pages = core.used_pages;
+    u.peak_used_pages = core.peak_used_pages;
+    u.total_pages = core.total_pages;
+    u.page_size = core.page_size;
+    return u;
+}
 
 /// Coalesce contiguous runs in a page table (for save/restore transfers).
 inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,

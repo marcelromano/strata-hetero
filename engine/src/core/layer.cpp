@@ -1067,7 +1067,9 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
             const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
             for (int64_t c = c1; c < end; ++c)
-                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
+                // N4: a chunk is unmapped at its own size - the last one of the range may be shorter than a
+                // granule, and asking the driver for a whole granule there failed (a silent no-op before)
+                if (const strata::core::VmmChunk h = p->range.unmap_chunk_bytes(c)) { give(h); ++n; }
         }
     }
     return n;

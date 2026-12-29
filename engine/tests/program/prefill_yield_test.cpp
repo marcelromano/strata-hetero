@@ -176,6 +176,66 @@ int main() {
     CHECK(py::q4_pass_tokens(2048, 600, false, true) == 512);
     CHECK(py::q4_pass_tokens(0, 512, false, true) == 1);
 
+    //  : edge cases of the mixed-batch prompt ceiling (this is the --prefill-yield-tokens switch; no second flag)
+    // 1) ceiling off / zero: never limits, with or without writers
+    CHECK(py::sub_piece(st(0, true, 2048)) == 0);
+    CHECK(py::sub_piece(st(0, false, 2048)) == 0);
+    CHECK(py::sub_piece(st(-1, true, 2048)) == 0);
+    // 2) ceiling below the chunk: fast form picks a grid divisor <= N; exact form keeps one whole grid chunk
+    CHECK(py::sub_piece(st(256, true, 2048, false)) == 256);
+    CHECK(py::sub_piece(st(256, true, 2048, true)) == 2048);
+    CHECK(py::sub_piece(st(1, true, 2048, false)) == 1);
+    CHECK(py::sub_piece(st(1, true, 2048, true)) == 2048);
+    // 3) ceiling above the chunk: whole grid chunks rounded down (<= N), both forms
+    CHECK(py::sub_piece(st(4097, true, 2048, false)) == 4096);
+    CHECK(py::sub_piece(st(4097, true, 2048, true)) == 4096);
+    CHECK(py::sub_piece(st(2048, true, 2048, false)) == 2048);
+    // 4) no writer decoding beside the read: no limit, whatever the ceiling or form
+    CHECK(py::sub_piece(st(256, false, 2048, false)) == 0);
+    CHECK(py::sub_piece(st(256, false, 2048, true)) == 0);
+    CHECK(py::sub_piece(st(8192, false, 2048, false)) == 0);
+    // 5) STRATA_PREFILL_YIELD_TOKENS_EXACT=1 is read from the env (non-zero = on)
+    CHECK(py::exact_setting("1"));
+    CHECK(py::exact_setting("2"));
+    CHECK(!py::exact_setting(""));
+    // 6) a prompt with a picture takes the usual path (text_only=false), with or without writers / exact
+    {
+        py::ReadState s = st(512, true, 2048, true);
+        s.text_only = false;
+        CHECK(py::sub_piece(s) == 0);
+        s = st(512, true, 2048, false);
+        s.text_only = false;
+        CHECK(py::sub_piece(s) == 0);
+        s = st(512, false, 2048, false);
+        s.text_only = false;
+        CHECK(py::sub_piece(s) == 0);
+    }
+
+    //  /pd runtime: floor is a quarter of the prompt chunk grid (Strata's n_ubatch analogue), and the
+    // effective cap is the value the read will actually use after the chunk-grid rounding (0 = off).
+    CHECK(py::floor_tokens(2048) == 512);
+    CHECK(py::floor_tokens(512) == 128);
+    CHECK(py::floor_tokens(3) == 1);
+    CHECK(py::floor_tokens(0) == 1);
+    CHECK(py::effective_cap(0, false, 2048) == 0);
+    CHECK(py::effective_cap(-1, false, 2048) == 0);
+    CHECK(py::effective_cap(512, false, 2048) == 512);
+    CHECK(py::effective_cap(600, false, 2048) == 512);
+    CHECK(py::effective_cap(5000, false, 2048) == 4096);
+    CHECK(py::effective_cap(600, true, 2048) == 2048);
+    CHECK(py::effective_cap(5000, true, 2048) == 4096);
+    CHECK(py::prompt_indivisible(600, 2048));             // fits one grid chunk: enters whole above the cap
+    CHECK(py::prompt_indivisible(2048, 2048));
+    CHECK(!py::prompt_indivisible(2049, 2048));
+    CHECK(!py::prompt_indivisible(0, 2048));
+    {
+        py::ReadState s = st(600, true, 2048, true);
+        s.lends_experts = true;
+        CHECK(py::sub_piece(s) == 0);
+        CHECK(py::effective_cap(600, true, 2048, true) == 0);
+        CHECK(py::effective_cap(600, true, 2048, false) == 2048);
+    }
+
     if (fails == 0) std::printf("prefill_yield_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

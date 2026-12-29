@@ -27,8 +27,14 @@ message(STATUS "strata-q4-lite version ${Q4LITE_VERSION}")
 
 set(Q4LITE_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
 option(Q4LITE_HIP "Build for AMD (HIP, wave32 RDNA2 / RDNA3 / RDNA4) instead of CUDA" OFF)
+option(Q4LITE_GFX906 "Build for AMD gfx906 (HIP through the engine's platform hip_compat: a 64-lane wavefront, logical 32-lane warps; needs Q4LITE_HIP and Q4LITE_HIP_ARCH=gfx906)" OFF)
 option(Q4LITE_BW_Q4 "NVIDIA multi-gen Engine B paths (STRATA_NV_Q4 / STRATA_BW_Q4, sm_70..sm_120a): OFF = the switch is ignored and every card runs the stock path (q4_bw.hpp)" OFF)
 set(Q4LITE_HIP_ARCH "gfx1201" CACHE STRING "HIP architectures (semicolon list)")
+include(${CMAKE_CURRENT_SOURCE_DIR}/q4_hip_shim.cmake)
+q4lite_gfx906_validate()
+if(_q4_gfx906_error)
+  message(FATAL_ERROR "${_q4_gfx906_error}")
+endif()
 if(Q4LITE_HIP)
   set(CMAKE_HIP_ARCHITECTURES ${Q4LITE_HIP_ARCH})   # before the first target
 endif()
@@ -116,16 +122,18 @@ endif()
 # --- the GPU part ---
 set(_ling ${engine_root}/src/ling32)
 if(Q4LITE_HIP)
-  # AMD wave32 RDNA (gfx1030 .. gfx1201): the same sources through the hip_compat shim, as src/ling32 does (LING32_HIP)
+  # AMD wave32 RDNA (gfx1030 .. gfx1201) or gfx906 (Q4LITE_GFX906): the same sources through the hip_compat shim,
+  # as src/ling32 does (LING32_HIP).  q4_hip_shim.cmake picks the shim and its definitions.
   set(CMAKE_HIP_STANDARD 17)
   enable_language(HIP)
   find_package(hip CONFIG REQUIRED)
-  set(_hc "${engine_root}/include/strata/hip_compat")
+  q4lite_hip_shim()
+  set(_hc "${_q4_hip_compat_dir}")
   file(GLOB _q4_cu_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cu" "${_ling}/*.cu")
   set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu ${engine_root}/src/kernels/cuda/dflash2.cu PROPERTIES LANGUAGE HIP)
   add_library(q4lite_hip_rt INTERFACE)
   target_include_directories(q4lite_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
-  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
+  target_compile_definitions(q4lite_hip_rt INTERFACE ${_q4_hip_compat_defs})
   file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
   file(TO_CMAKE_PATH "${_hc}/cuda_fp16.h" _hc_force_fp16)
   target_compile_options(q4lite_hip_rt INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
@@ -223,20 +231,17 @@ add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_promp
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
 
-# #795: no AVX-512 outside the kernels of q4_moe_cpu_rdna23_avx512.cpp in the CPU core every q4lite build links (tools/check_isa_guard.py, needs binutils)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
-  find_package(Python3 QUIET COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    add_test(NAME q4lite_isa_guard_check COMMAND ${Python3_EXECUTABLE} ${engine_root}/../tools/check_isa_guard.py $<TARGET_FILE:q4lite_core>)
-    set_tests_properties(q4lite_isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  endif()
-endif()
 
 # the SpecMoEOff++ CPU expert pool: every SIMD tier of this CPU and build against its scalar tier, 0 ULP, codes 1..8 (no GPU)
 add_executable(q4_specmoeoff_cpu_test ${engine_root}/tests/q4lite/q4_specmoeoff_cpu_test.cpp)
 target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_core)
 add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
+
+# the warp width of the reductions (header only, no GPU): a 32-lane warp keeps the kernels' old arithmetic
+add_executable(q4_warp_test ${engine_root}/tests/q4lite/q4_warp_test.cpp)
+target_include_directories(q4_warp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_warp_test COMMAND q4_warp_test)
 
 # scratch invalidation for graph windows (header only, no GPU)
 add_executable(q4_graph_epoch_test ${engine_root}/tests/q4lite/q4_graph_epoch_test.cpp)

@@ -12,7 +12,7 @@ the ncx pool seeds from the pack's STRP prior, admits by LRU and has its own cop
 
 ## Basalt (MIT)
 
-The prefill design of `ncx/ncx_expert_bw_big.inc` (one expert-grouped block-scaled FP8 GEMM tile per CTA over many rows of an expert, in place of one tile per 16 rows) follows the public design of Basalt v0.9.0 (https://github.com/jesdga95/basalt, `src/prefill/moe_mxfp8.cu`). No Basalt file is copied; the kernel is written for this pack layout and checked against the ggml gates (`tools/check_no_ggml.py`, `tools/check_no_mmq.py`, `tools/ggml_similarity.py`). Basalt is itself a fork of Strata. Its licence:
+The prefill design of `ncx/ncx_expert_bw_big.inc` (one expert-grouped block-scaled FP8 GEMM tile per CTA over many rows of an expert, in place of one tile per 16 rows) follows the public design of Basalt v0.9.0 (https://github.com/jesdga95/basalt, `src/prefill/moe_mxfp8.cu`). No Basalt file is copied; the kernel is written for this pack layout and is written for this pack layout. Basalt is itself a fork of Strata. Its licence:
 
     MIT License
     

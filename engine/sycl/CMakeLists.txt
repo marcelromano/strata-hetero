@@ -280,7 +280,7 @@ include(${STRATA_ROOT}/cmake/backends/quant.cmake)     # strata_quant_layer(): t
 strata_ggml_resolve("${STRATA_ROOT}")
 if(STRATA_NATIVE_EXPERTS)
   # ggml-base / ggml-cpu only where something links them: the ggml-cpu pool and the parity programs (ggml as their reference).  The release
-  # build (packaging/build_sycl_linux.sh: parity off) has no ggml.
+  # Linux SYCL build (parity off) has no ggml.
   if(NOT STRATA_OWN_CPU_QUANT OR STRATA_SYCL_PARITY)
     strata_sycl_ggml()
   else()

@@ -18,6 +18,7 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/expert_names.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -1491,9 +1492,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
                       cudaMemcpyDeviceToDevice));
         bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
         // the routed experts: [gate | up | down] per expert, the native expert layout
-        size_t sg = 0, su = 0, sd = 0;
-        const strata::TensorInfo* tg = find(L(l, "ffn_gate_exps.weight"), sg);
-        const strata::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
+        // gate/up come as two tensors or as one fused ffn_gate_up_exps ([gate rows | up rows] on ne1, the
+        // llama.cpp/qwen3next layout): then both views are offsets into the one payload, no copy
+        size_t sd = 0;
+        strata::core::ExpertSrc gs, us;
+        if (!strata::core::find_gate_up(gm, l, g.n_embd, g.n_ff, gs, us, err)) return false;
+        const strata::TensorInfo* tg = gs.info;
+        const strata::TensorInfo* tu = us.info;
         const strata::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
         if (tg->type != tu->type) {
             err = L(l, "ffn_gate_exps / ffn_up_exps differ in type");
@@ -1509,8 +1514,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
         const size_t al = lcm_sz(lcm_sz(block_bytes(y.L.gu_type), block_bytes(y.L.d_type)), 16);
         y.stride = (y.L.bytes + al - 1) / al * al;
-        y.src_g = gm.shard(sg).tensor_data(*tg);
-        y.src_u = gm.shard(su).tensor_data(*tu);
+        y.src_g = gm.shard(gs.shard).tensor_data(*tg) + gs.offset;
+        y.src_u = gm.shard(us.shard).tensor_data(*tu) + us.offset;
         y.src_d = gm.shard(sd).tensor_data(*td);
         y.src_gsz = gsz;
         y.src_dsz = dsz;

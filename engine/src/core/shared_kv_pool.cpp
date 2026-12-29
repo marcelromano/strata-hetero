@@ -356,6 +356,18 @@ int64_t shared_kv_exclusive_pages(const SessionState& s) {
     return shared_kv_exclusive_pages(*s.shared_kv);
 }
 
+SharedKvSlotUsage shared_kv_slot_usage(const SharedKvBinding& b) {
+    if (!b.arena) return {};
+    SharedKvArena& a = *b.arena;
+    std::lock_guard<std::mutex> lk(a.mu);
+    return shared_kv_slot_usage_from_core(a.core, b.host_page_table, b.active_pages);
+}
+
+SharedKvSlotUsage shared_kv_slot_usage(const SessionState& s) {
+    if (!s.shared_kv) return {};
+    return shared_kv_slot_usage(*s.shared_kv);
+}
+
 int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cells) {
     if (!b.arena || upto_cells <= 0) return 0;
     SharedKvArena& a = *b.arena;
@@ -392,12 +404,17 @@ static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t d
 }
 
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err) {
+    return shared_kv_prepare_write(b, pos0, n_tokens, stream, err, false);
+}
+
+bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err,
+                             bool preserve_pages) {
     if (n_tokens <= 0 || !b.arena) return true;
     SharedKvArena& a = *b.arena;
     SharedKvPrepareResult res;
     {
         std::lock_guard<std::mutex> lk(a.mu);
-        res = a.core.prepare_write(b.host_page_table, b.max_pages, b.active_pages, pos0, n_tokens, err);
+        res = a.core.prepare_write(b.host_page_table, b.max_pages, b.active_pages, pos0, n_tokens, err, preserve_pages);
     }
     if (!res.ok) return false;
     if (res.dirty_hi < res.dirty_lo && res.cow_copies.empty()) return true;

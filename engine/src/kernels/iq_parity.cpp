@@ -1,6 +1,6 @@
 // src/kernels/iq_parity.cpp - plan v0.3 P6: the i-quant kernels against gguf-py on generated rows.
 //
-//     python tools/iq_fixture.py --out <dir> && build/iq_parity <dir>
+//     python terminal/tools/iq_fixture.py --out <dir> && build/iq_parity <dir>
 //
 // The fixtures are GENERATED (deterministic; TODO 24) - tools/iq_fixture.py writes each type's raw block
 // bytes and the gguf-py dequantized reference (Q2_0, this repository's type 42, is dequantized by
@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         std::FILE* g = std::fopen((dir + "/" + nm + ".f32").c_str(), "rb");
         if (!f || !g) {
             std::printf("%-8s missing fixture: %s/%s.bin or %s/%s.f32 - generate the fixtures first with "
-                        "python tools/iq_fixture.py --out %s (deterministic; see the tool's --help)\n",
+                        "python terminal/tools/iq_fixture.py --out %s (deterministic; see the tool's --help)\n",
                         nm, dir.c_str(), nm, dir.c_str(), nm, dir.c_str());
             if (f) std::fclose(f);
             if (g) std::fclose(g);

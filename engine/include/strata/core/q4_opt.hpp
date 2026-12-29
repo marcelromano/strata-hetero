@@ -40,6 +40,8 @@ inline bool q4_opt_enabled() {
         return v != nullptr && v[0] == '0';
     }();
     if (env_off) return false;
+    // Opt-in STRATA_RDNA23_FATBIN=1 on gfx1100 inside the gfx906;gfx1100 HIP fatbin (default OFF).
+    if (strata::core::rdna23_fatbin_active()) return true;
     if (strata::core::rdna23_active()) return true;
     if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) return true;
     if (strata::core::xtx_q4_active()) return true;

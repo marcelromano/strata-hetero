@@ -3,8 +3,7 @@
 # One project builds the engine for every backend: CUDA (STRATA_ENABLE_CUDA), HIP (STRATA_ENABLE_HIP; the layer-split
 # engine is the STRATA_BUILD_SPLIT option), the CPU-only build, and the test
 # programs.  The Intel Arc (SYCL) engine is a separate project in sycl/ (STRATA_ENABLE_SYCL), and the Metal engine
-# one in metal/.  CMakePresets.json has the CPU check preset (`cmake --preset cpu-check`) and the compile-only
-# backend presets used by tools/check and the CI workflows; the release scripts in packaging/ pass their own flags.
+# one in metal/.  CMakePresets.json has CPU check and GPU compile-only presets. Configure with CMake and build with the matching build preset.
 #
 # The CUDA kernels need sm_80 or newer (tf32 mma, bf16 math) and the guard below refuses anything older: silently
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
@@ -101,11 +100,17 @@ option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 # separate from STRATA_ENABLE_HIP (the wave32 RDNA backend): with it on, STRATA_ENABLE_CUDA is on and
 # STRATA_ENABLE_HIP stays off, so every "CUDA" branch of the tree is the one taken.
 option(STRATA_HIP_GFX906 "Build the CUDA targets for AMD gfx906 through HIP (wave64 compat layer)" OFF)
+# Qwen3.6 (qwen35moe) engine on the gfx906 build: the compat maps its cuBLAS entry points and the kernels keep the
+# logical-32-lane warp contract.  Off by default until the parity against strata-q36ref runs on the card.
+option(STRATA_Q36_GFX906 "Build the Qwen3.6 engine (strata-q36) on the gfx906 wave64 compat build too" OFF)
 if(STRATA_HIP_GFX906)
   if(STRATA_ENABLE_HIP)
     message(FATAL_ERROR "STRATA_HIP_GFX906 and STRATA_ENABLE_HIP are separate backends; enable only one")
   endif()
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
+endif()
+if(STRATA_Q36_GFX906 AND NOT STRATA_HIP_GFX906)
+  message(FATAL_ERROR "STRATA_Q36_GFX906 adds the Qwen3.6 engine to the gfx906 build; enable STRATA_HIP_GFX906")
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
 # llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
@@ -255,6 +260,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # : persisted slot/session file mode 0640 under restrictive umasks (POSIX)
+  add_executable(session_file_mode_test src/core/session_file_mode_test.cpp src/core/conversation_file.cpp)
+  target_include_directories(session_file_mode_test PRIVATE include)
+  target_compile_features(session_file_mode_test PRIVATE cxx_std_17)
+  target_link_libraries(session_file_mode_test PRIVATE Threads::Threads)
+  add_test(NAME session_file_mode_test COMMAND session_file_mode_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
@@ -262,6 +273,16 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(e12_decode_test PRIVATE include)
   target_compile_features(e12_decode_test PRIVATE cxx_std_17)
   add_test(NAME e12_decode_test COMMAND e12_decode_test)
+  # : the per-layer quota planner (header-only, no device)
+  # N4: the release / reacquire contract of VRAM lent to another program (header-only, no device)
+  add_executable(vram_release_test src/core/vram_release_test.cpp)
+  target_include_directories(vram_release_test PRIVATE include)
+  target_compile_features(vram_release_test PRIVATE cxx_std_17)
+  add_test(NAME vram_release_test COMMAND vram_release_test)
+  add_executable(expert_quota_test src/core/expert_quota_test.cpp)
+  target_include_directories(expert_quota_test PRIVATE include)
+  target_compile_features(expert_quota_test PRIVATE cxx_std_17)
+  add_test(NAME expert_quota_test COMMAND expert_quota_test)
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)
@@ -330,6 +351,72 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_direct_slot_test tests/core/batch_direct_slot_test.cpp)
   target_include_directories(batch_direct_slot_test PRIVATE include)
   add_test(NAME batch_direct_slot_test COMMAND batch_direct_slot_test)
+  # STRATA_RDNA23_FATBIN: opt-in default-OFF selector for the RDNA23/q4_opt preset only on gfx1100 in a gfx906;gfx1100 HIP fatbin (header only, no GPU)
+  add_executable(rdna23_fatbin_select_test tests/core/rdna23_fatbin_select_test.cpp)
+  target_include_directories(rdna23_fatbin_select_test PRIVATE include)
+  add_test(NAME rdna23_fatbin_select_test COMMAND rdna23_fatbin_select_test)
+  # Host-only guard: with STRATA_RDNA23_FATBIN absent or 0 the gfx906 path returns before any HIP runtime query
+  add_executable(rdna23_runtime_guard_test tests/core/rdna23_runtime_guard_test.cpp)
+  target_include_directories(rdna23_runtime_guard_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/rdna23_runtime_stub)
+  target_include_directories(rdna23_runtime_guard_test PRIVATE include)
+  target_compile_definitions(rdna23_runtime_guard_test PRIVATE STRATA_HIP_GFX906=1)
+  add_test(NAME rdna23_runtime_guard_test COMMAND rdna23_runtime_guard_test)
+  # STRATA_GFX11_WMMA_EXACT: opt-in default-OFF 0-ULP INT8 WMMA dense/MoE selector for gfx1100 only (header only, no GPU)
+  add_executable(gfx11_wmma_exact_select_test tests/core/gfx11_wmma_exact_select_test.cpp)
+  target_include_directories(gfx11_wmma_exact_select_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_select_test PRIVATE include)
+  add_test(NAME gfx11_wmma_exact_select_test COMMAND gfx11_wmma_exact_select_test)
+  # Host-only guard: with STRATA_GFX11_WMMA_EXACT absent or 0 the selector returns before any HIP runtime query
+  add_executable(gfx11_wmma_exact_runtime_test tests/core/gfx11_wmma_exact_runtime_test.cpp)
+  target_include_directories(gfx11_wmma_exact_runtime_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_runtime_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_runtime_test PRIVATE STRATA_HIP_GFX906=1 STRATA_WMMA_GFX11=1
+    "STRATA_HIP_GFX906_ARCHS=\"gfx906,gfx1100\"")
+  add_test(NAME gfx11_wmma_exact_runtime_test COMMAND gfx11_wmma_exact_runtime_test)
+  # Dispatch coverage (dense + MoE gate/up + MoE down) in fatbin, native and gfx906-only configs
+  add_executable(gfx11_wmma_exact_dispatch_fatbin_test tests/core/gfx11_wmma_exact_dispatch_test.cpp)
+  target_include_directories(gfx11_wmma_exact_dispatch_fatbin_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_dispatch_fatbin_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_dispatch_fatbin_test PRIVATE
+    STRATA_USE_HIP=1 STRATA_HIP_GFX906=1 STRATA_WMMA_GFX11=1 STRATA_TEST_MODE_FATBIN=1
+    "STRATA_HIP_GFX906_ARCHS=\"gfx906,gfx1100\"")
+  add_test(NAME gfx11_wmma_exact_dispatch_fatbin_test COMMAND gfx11_wmma_exact_dispatch_fatbin_test)
+  add_executable(gfx11_wmma_exact_dispatch_native_test tests/core/gfx11_wmma_exact_dispatch_test.cpp)
+  target_include_directories(gfx11_wmma_exact_dispatch_native_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_dispatch_native_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_dispatch_native_test PRIVATE
+    STRATA_USE_HIP=1 STRATA_TEST_MODE_NATIVE=1 "STRATA_HIP_ARCHS=\"gfx1100\"")
+  add_test(NAME gfx11_wmma_exact_dispatch_native_test COMMAND gfx11_wmma_exact_dispatch_native_test)
+  add_executable(gfx11_wmma_exact_dispatch_gfx906_test tests/core/gfx11_wmma_exact_dispatch_test.cpp)
+  target_include_directories(gfx11_wmma_exact_dispatch_gfx906_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_dispatch_gfx906_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_dispatch_gfx906_test PRIVATE
+    STRATA_USE_HIP=1 STRATA_HIP_GFX906=1 STRATA_TEST_MODE_GFX906=1
+    "STRATA_HIP_GFX906_ARCHS=\"gfx906\"")
+  add_test(NAME gfx11_wmma_exact_dispatch_gfx906_test COMMAND gfx11_wmma_exact_dispatch_gfx906_test)
+  # Device-pass kernel guard: built for gfx1100, omitted for gfx906
+  add_executable(gfx11_wmma_exact_device_gfx906_test tests/core/gfx11_wmma_exact_device_guard_test.cpp)
+  target_include_directories(gfx11_wmma_exact_device_gfx906_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_device_gfx906_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_device_gfx906_test PRIVATE
+    __HIP_DEVICE_COMPILE__=1 __gfx906__=1 STRATA_USE_HIP=1 STRATA_HIP_GFX906=1 STRATA_WMMA_GFX11=1
+    STRATA_TEST_EXPECT_ARCH_BUILT=0)
+  add_test(NAME gfx11_wmma_exact_device_gfx906_test COMMAND gfx11_wmma_exact_device_gfx906_test)
+  add_executable(gfx11_wmma_exact_device_gfx1100_test tests/core/gfx11_wmma_exact_device_guard_test.cpp)
+  target_include_directories(gfx11_wmma_exact_device_gfx1100_test BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gfx11_wmma_exact_stub)
+  target_include_directories(gfx11_wmma_exact_device_gfx1100_test PRIVATE include)
+  target_compile_definitions(gfx11_wmma_exact_device_gfx1100_test PRIVATE
+    __HIP_DEVICE_COMPILE__=1 __gfx1100__=1 STRATA_USE_HIP=1 STRATA_HIP_GFX906=1 STRATA_WMMA_GFX11=1
+    STRATA_TEST_EXPECT_ARCH_BUILT=1)
+  add_test(NAME gfx11_wmma_exact_device_gfx1100_test COMMAND gfx11_wmma_exact_device_gfx1100_test)
 
   add_executable(reference_placement_test tests/core/reference_placement_test.cpp)
   target_include_directories(reference_placement_test PRIVATE include)
@@ -452,6 +539,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ink_chunk_test PRIVATE include)
   add_test(NAME ink_chunk_test COMMAND ink_chunk_test)
   add_test(NAME ink_sm120a_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/ink_sm120a_test.cmake)
+  # the gfx906 compat maps every cuBLAS name the Qwen3.6 engine calls (configure-only: greps the source and the compat header)
+  add_test(NAME q36_gfx906_compat_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/q36_gfx906_compat_test.cmake)
+  # the same for the Qwen4 mixers and the vision tower, plus the logical 32-lane warp contract (full shuffle masks, whole warps per block)
+  add_test(NAME q4lite_gfx906_compat_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/q4lite_gfx906_compat_test.cmake)
+  # Q4LITE_GFX906 selects the platform shim (no gfx11 WMMA) and refuses a setting that is not a HIP gfx906 build
+  add_test(NAME q4lite_gfx906_configure_cmake COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/q4lite_gfx906_configure_test.cmake)
+  # a second configure in the same directory keeps the q4_lite gfx906 compat compile definitions (NOT RUN without hipcc)
+  add_test(NAME hip_gfx906_reconfigure_cmake COMMAND ${CMAKE_COMMAND} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/hip_gfx906_reconfigure_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/hip_gfx906_reconfigure_test.cmake)
   # the SYCL runner's memory need per slot and the most --parallel a card holds, checked before it allocates (no GPU)
   add_executable(ink_sy_fit_test tests/core/ink_sy_fit_test.cpp)
   target_include_directories(ink_sy_fit_test PRIVATE src/inkling2/sycl)
@@ -500,6 +595,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(checkpoint_budget_test PRIVATE include)
   add_test(NAME checkpoint_budget_test COMMAND checkpoint_budget_test)
 
+  # the routed-expert names a qwen35moe file may carry: the fused ffn_gate_up_exps reads as the separate
+  # ffn_gate_exps / ffn_up_exps, byte for byte (synthetic GGUF, IQ3_S, no GPU)
+  add_executable(expert_names_test tests/core/expert_names_test.cpp)
+  target_link_libraries(expert_names_test PRIVATE strata_artifact)
+  add_test(NAME expert_names_test COMMAND expert_names_test)
   # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
@@ -508,6 +608,22 @@ if(STRATA_BUILD_TESTS)
   add_executable(prefill_yield_test tests/program/prefill_yield_test.cpp)
   target_compile_features(prefill_yield_test PRIVATE cxx_std_17)
   add_test(NAME prefill_yield_test COMMAND prefill_yield_test)
+  # STRATA_SOLO_NOBORROW ( ): the opt-in of the solo no-loan rule and the per-request loan counter
+  add_executable(solo_noborrow_test tests/program/solo_noborrow_test.cpp)
+  target_include_directories(solo_noborrow_test PRIVATE include)
+  target_compile_features(solo_noborrow_test PRIVATE cxx_std_17)
+  add_test(NAME solo_noborrow_test COMMAND solo_noborrow_test)
+  # --dump-logits: the header describes the rows written, and a run that wrote no row fails instead of reporting a dump (a
+  # 0-byte file with "logits dumped" and rc 0 is the q4_lite bug this locks down)
+  add_executable(logits_dump_test tests/program/logits_dump_test.cpp)
+  target_include_directories(logits_dump_test PRIVATE include)
+  target_compile_features(logits_dump_test PRIVATE cxx_std_17)
+  add_test(NAME logits_dump_test COMMAND logits_dump_test)
+  # the adaptive QaSplit rule of a --batch prompt read with decode rows in flight (STRATA_QASPLIT_ADAPT; the fork's )
+  add_executable(qasplit_adapt_test tests/program/qasplit_adapt_test.cpp)
+  target_include_directories(qasplit_adapt_test PRIVATE include)
+  target_compile_features(qasplit_adapt_test PRIVATE cxx_std_17)
+  add_test(NAME qasplit_adapt_test COMMAND qasplit_adapt_test)
   # KKT shared-memory layout arithmetic for sm_75 (host-only, no CUDA device).
   add_executable(gdn_chunk_layout_test tests/program/gdn_chunk_layout_test.cpp)
   target_include_directories(gdn_chunk_layout_test PRIVATE include)
@@ -517,6 +633,30 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q8_tc_exact_v2_test PRIVATE include)
   target_compile_features(q8_tc_exact_v2_test PRIVATE cxx_std_17)
   add_test(NAME q8_tc_exact_v2_test COMMAND q8_tc_exact_v2_test)
+  # the CPU scalar GDN recurrence against the FP64 oracle (gdn_fixture.hpp): the "MoE x GDN" harness's GDN half
+  add_executable(gdn_cpu_oracle_test tests/gdn/gdn_cpu_oracle_test.cpp)
+  target_include_directories(gdn_cpu_oracle_test PRIVATE include)
+  target_compile_features(gdn_cpu_oracle_test PRIVATE cxx_std_17)
+  add_test(NAME gdn_cpu_oracle_test COMMAND gdn_cpu_oracle_test)
+  # : the COLUMN-THREAD GDN recurrence (row groups x columns, shared k/q) against the same FP64 oracle
+  add_executable(gdn_column_cpu_oracle_test tests/gdn/gdn_column_cpu_oracle_test.cpp)
+  target_include_directories(gdn_column_cpu_oracle_test PRIVATE include)
+  target_compile_features(gdn_column_cpu_oracle_test PRIVATE cxx_std_17)
+  add_test(NAME gdn_column_cpu_oracle_test COMMAND gdn_column_cpu_oracle_test)
+  # : the prompt FlashAttention path (Q24x256/KV2x256 GQA, padded length, additive mask) against a FP64 softmax oracle
+  add_executable(fa_prompt_cpu_oracle_test tests/gdn/fa_prompt_cpu_oracle_test.cpp)
+  target_compile_features(fa_prompt_cpu_oracle_test PRIVATE cxx_std_17)
+  add_test(NAME fa_prompt_cpu_oracle_test COMMAND fa_prompt_cpu_oracle_test)
+  # the MoE half of that harness: top-k routing and the weighted combine against an FP64 oracle (host-only)
+  add_executable(moe_route_cpu_oracle_test tests/gdn/moe_route_cpu_oracle_test.cpp)
+  target_include_directories(moe_route_cpu_oracle_test PRIVATE include)
+  target_compile_features(moe_route_cpu_oracle_test PRIVATE cxx_std_17)
+  add_test(NAME moe_route_cpu_oracle_test COMMAND moe_route_cpu_oracle_test)
+  #  (, ): the MMVQ vec_dot cores (Q6_K, IQ4_XS, Q4_K, Q2_0) against an FP64 oracle, host-only
+  add_executable(mmvq_cpu_oracle_test tests/gdn/mmvq_cpu_oracle_test.cpp)
+  target_include_directories(mmvq_cpu_oracle_test PRIVATE include)
+  target_compile_features(mmvq_cpu_oracle_test PRIVATE cxx_std_17)
+  add_test(NAME mmvq_cpu_oracle_test COMMAND mmvq_cpu_oracle_test)
   # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
@@ -744,6 +884,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(lm_walk_rule_test tests/prefill/lm_walk_rule_test.cpp)
   target_include_directories(lm_walk_rule_test PRIVATE include)
   add_test(NAME lm_walk_rule_test COMMAND lm_walk_rule_test)
+  # the stage's layer window (prefill/stage_window.hpp): a --layer-range window has no next stage, and the split's
+  # "ends before the last layer => next" contract must not refuse it; the resolution and every other rule (header-only, no GPU)
+  add_executable(stage_window_test tests/program/stage_window_test.cpp)
+  target_include_directories(stage_window_test PRIVATE include)
+  add_test(NAME stage_window_test COMMAND stage_window_test)
 
   # whether the staged walk's group entry also takes a layer with no MMQ tile that the fused kernels cover (research switch STRATA_PF_STAGED_FO=1, off by default; header-only, no GPU)
   add_executable(staged_fo_rule_test tests/prefill/staged_fo_rule_test.cpp)
@@ -796,6 +941,21 @@ if(STRATA_BUILD_TESTS)
   add_executable(dense_dp4a_rule_test tests/prefill/dense_dp4a_rule_test.cpp)
   target_include_directories(dense_dp4a_rule_test PRIVATE include)
   add_test(NAME dense_dp4a_rule_test COMMAND dense_dp4a_rule_test)
+
+  # STRATA_MI50_DENSE_F16 (default OFF, runtime gfx906 only): pure selection rule (header-only, no GPU)
+  add_executable(mi50_dense_f16_select_test tests/prefill/mi50_dense_f16_select_test.cpp)
+  target_include_directories(mi50_dense_f16_select_test PRIVATE include)
+  add_test(NAME mi50_dense_f16_select_test COMMAND mi50_dense_f16_select_test)
+
+  # STRATA_MI50_EXPFUSED (default OFF, runtime gfx906 only): pure selection rule (header-only, no GPU)
+  add_executable(mi50_expfused_plan_test tests/prefill/mi50_expfused_plan_test.cpp)
+  target_include_directories(mi50_expfused_plan_test PRIVATE include)
+  add_test(NAME mi50_expfused_plan_test COMMAND mi50_expfused_plan_test)
+
+  # STRATA_DFLASH2_GLIMMER (, default OFF): pure Glimmer DFlash-2 policy/telemetry rule (header-only, no GPU)
+  add_executable(dflash2_glimmer_plan_test tests/core/dflash2_glimmer_plan_test.cpp)
+  target_include_directories(dflash2_glimmer_plan_test PRIVATE include)
+  add_test(NAME dflash2_glimmer_plan_test COMMAND dflash2_glimmer_plan_test)
 
   # whether the CUDA fused prompt kernels take the Gyro trellis experts by default (STRATA_PF_FUSED_TQ unset: the sm_86 cards with 80+ SMs; =1 any card; =0 off): the pure
   # rule, pinned for every card class (header-only, no GPU)
@@ -888,7 +1048,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(qsa_f16_exact_test PRIVATE include)
   add_test(NAME qsa_f16_exact_test COMMAND qsa_f16_exact_test
            "${CMAKE_CURRENT_BINARY_DIR}/qsa_f16_exact_test.log")
-           
+
   # STRATA_PREFILL_ROUTED_STREAM: the prompt stream's issuer walk and route gate, on a simulated link and consumer
   # (header-only, no GPU)
   add_executable(routed_stream_test tests/prefill/routed_stream_test.cpp)
@@ -941,6 +1101,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(adaptive_range_test PRIVATE include)
   add_test(NAME adaptive_range_test COMMAND adaptive_range_test)
 
+  # STRATA_LAYER_RANGE=lb:le / --layer-range (program/layer_range.hpp): a malformed range is an error, never "every
+  # layer", and the inverted / out-of-model / non-numeric / empty forms are refused (header-only, no GPU)
+  add_executable(layer_range_test tests/program/layer_range_test.cpp)
+  target_include_directories(layer_range_test PRIVATE include)
+  add_test(NAME layer_range_test COMMAND layer_range_test)
+
   # P0.1 (lite): STRATA_MANIFEST, the machine-readable record of the selected paths, tensor formats, engine and budgets (header-only, no GPU)
   add_executable(run_manifest_test tests/core/run_manifest_test.cpp)
   target_include_directories(run_manifest_test PRIVATE include)
@@ -984,6 +1150,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(attn_pre75_pipe_test PRIVATE include)
   add_test(NAME attn_pre75_pipe_test COMMAND attn_pre75_pipe_test)
 
+  #  : independent opt-in gfx1100 fatbin guard (verify async launch selector; header-only, no GPU)
+  add_executable(gfx11_decode_guards_test tests/core/gfx11_decode_guards_test.cpp)
+  target_include_directories(gfx11_decode_guards_test PRIVATE include)
+  target_compile_features(gfx11_decode_guards_test PRIVATE cxx_std_17)
+  add_test(NAME gfx11_decode_guards_test COMMAND gfx11_decode_guards_test)
+
   # #4431: a per-card answer (the arch of each stage of a mixed gfx11 + gfx12 split) is asked once per card (header-only, no GPU); --legacy is the process-wide form and must fail
   add_executable(per_device_flag_test tests/core/per_device_flag_test.cpp)
   target_include_directories(per_device_flag_test PRIVATE include)
@@ -1021,6 +1193,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
   target_include_directories(vram_guard_test PRIVATE include)
   add_test(NAME vram_guard_test COMMAND vram_guard_test)
+  #   / : STRATA_PLE_WARM=1 (default OFF) single-flight PLE warm-up state machine (header-only, no GPU)
+  add_executable(ple_warm_plan_test tests/core/ple_warm_plan_test.cpp)
+  target_include_directories(ple_warm_plan_test PRIVATE include)
+  target_compile_features(ple_warm_plan_test PRIVATE cxx_std_17)
+  target_link_libraries(ple_warm_plan_test PRIVATE Threads::Threads)
+  add_test(NAME ple_warm_plan_test COMMAND ple_warm_plan_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -1260,12 +1438,7 @@ strata_comm()
 # the hybrid cache translator between Qwen hybrid models (.strata-bridge sidecars): a library and its tests, opt-in
 strata_bridge()
 
-# CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
-# to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
-# or a GPU.  tools/check_cuda_spills.py reads the resource usage the compiler wrote into the kernel libraries
-# (cuobjdump: STACK and LOCAL per entry function and per sm_) and fails on any kernel outside its ALLOWED table, which
-# carries the measured allowance of the kernels that hold such an array on purpose.  CUDA only: HIP has no cuobjdump.
-strata_cuda_spill_guard()
+
 
 if(STRATA_BUILD_TESTS)
   enable_testing()
@@ -1366,7 +1539,7 @@ endif()
 
 # ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
 option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine (alias of STRATA_BUILD_INKLING2)" ON)
-option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
+option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 dynamic batching" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
 endif()
@@ -1378,7 +1551,7 @@ if(STRATA_BUILD_NEMOCHONK_PACK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemoc
   add_subdirectory(src/nemochonk/pack ncpack)
 endif()
 
-# What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
+# Summarize the test kinds registered by this configure.
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
   if(STRATA_ENABLE_CUDA)

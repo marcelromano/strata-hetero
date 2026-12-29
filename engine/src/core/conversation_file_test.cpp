@@ -1,9 +1,11 @@
 // CPU-only tests for the on-disk session format (include/strata/core/conversation_file.hpp).
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/ckpt_cow.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -12,8 +14,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <new>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -104,8 +108,12 @@ bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoi
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
     if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
-        !same_checkpoint(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() || a.kv.size() != b.kv.size())
+        !same_checkpoint(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() || a.kv.size() != b.kv.size() ||
+        a.stage_images.size() != b.stage_images.size())
         return false;
+#ifdef STRATA_WITH_LOOP
+    if (a.loop_key != b.loop_key) return false;
+#endif
     for (size_t i = 0; i < a.checkpoints.size(); ++i)
         if (!same_checkpoint(a.checkpoints[i], b.checkpoints[i])) return false;
     for (size_t i = 0; i < a.kv.size(); ++i) {
@@ -115,6 +123,8 @@ bool same(const SavedConversation& a, const SavedConversation& b) {
             !(x.k == y.k) || !(x.v == y.v) || !(x.k_scale == y.k_scale) || !(x.v_scale == y.v_scale) ||
             !(x.pooled == y.pooled)) return false;
     }
+    for (size_t k = 0; k < a.stage_images.size(); ++k)
+        if (!same(a.stage_images[k], b.stage_images[k])) return false;
     return true;
 }
 
@@ -132,6 +142,7 @@ bool no_temp(const fs::path& dir) {
     for (const auto& e : fs::directory_iterator(dir)) {
         const std::string n = e.path().filename().string();
         if (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0 && n != "keep.bin.tmp") return false;
+        if (n.size() > 4 && n.compare(n.size() - 4, 4, ".old") == 0) return false;   // the kept previous file
     }
     return true;
 }
@@ -147,6 +158,568 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
         return false;
     }
     return !ok && !error.empty();
+}
+
+void test_layer_split(const fs::path& dir, const SessionFileIdentity& id) {
+    SavedConversation split;
+    SavedConversation later;
+    split.geometry[1] = later.geometry[1] = 48;
+    split.layer_hi = later.layer_lo = 24;
+    later.layer_hi = 48;
+    split.live = checkpoint(32, 1);
+    later.live = checkpoint(32, 2);
+    split.live.imgs.clear();
+    later.live.imgs.clear();
+    split.checkpoints = {checkpoint(9, 3)};
+    later.checkpoints = {checkpoint(9, 4)};
+    split.checkpoints[0].imgs.clear();
+    later.checkpoints[0].imgs.clear();
+#ifdef STRATA_WITH_LOOP
+    split.loop_key = later.loop_key = 77;
+#endif
+    ConversationKv first;
+    first.cells = 32;
+    first.k = pattern(113, 7);
+    first.v = pattern(93, 8);
+    ConversationKv last;
+    last.cells = 32;
+    last.k = pattern(235, 9);
+    last.v = pattern(63, 10);
+    split.kv.push_back(std::move(first));
+    later.kv.push_back(std::move(last));
+    split.stage_images.push_back(std::move(later));
+
+    auto limits_for = [](const SavedConversation& s) {
+        SessionReadLimits limits;
+        limits.geometry = s.geometry;
+        limits.layer_range = std::make_pair(s.layer_lo, s.layer_hi);
+        limits.max_tokens = 32;
+        limits.max_checkpoints = 1;
+        limits.max_kv_layers = 1;
+        limits.max_state_bytes = {4099, 77, 301, 64, 8};
+        limits.max_kv_bytes = {{s.kv[0].k.size(), s.kv[0].v.size(), 0, 0, 0}};
+        return limits;
+    };
+    auto limits = limits_for(split);
+    limits.stage_limits.push_back(limits_for(split.stage_images[0]));
+    size_t written = 0, read = 0;
+    std::string error;
+    const auto path = dir / "staged.bin";
+    if (!session_file_write(path.string(), split, id, written, error)) {
+        check(false, "layer split: write succeeds");
+        return;
+    }
+    const auto disk = slurp(path);
+    check(disk.size() >= 12 && std::memcmp(disk.data(), "STRSESS\x01", 8) == 0 && (uint8_t) disk[8] == 2,
+          "layer split: default writer emits STRSESS v2 (not v3 without the env)");
+    SavedConversation back;
+    check(session_file_read(path.string(), id, back, read, error, limits) && read == written && same(split, back),
+          "layer split: running state, checkpoints, and each stage's K/V round trip");
+
+    auto meta = split;
+    std::vector<std::vector<SessionKvSource>> sources(2);
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& kv = i == 0 ? split.kv[0] : split.stage_images[0].kv[0];
+        const std::array<const ConversationBuffer*, 5> parts{&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+        SessionKvSource source;
+        source.cells = kv.cells;
+        for (size_t j = 0; j < parts.size(); ++j) source.sizes[j] = parts[j]->size();
+        source.read = [parts](size_t j, size_t off, void* dst, size_t n) { return parts[j]->read(dst, off, n); };
+        sources[i].push_back(std::move(source));
+    }
+    meta.kv.clear();
+    meta.stage_images[0].kv.clear();
+    check(session_file_write_staged(path.string(), meta, sources, id, written, error) && slurp(path) == disk,
+          "layer split: staged streaming and captured saves have identical bytes");
+    sources[1][0].read = [](size_t, size_t, void*, size_t) { return false; };
+    check(!session_file_write_staged(path.string(), meta, sources, id, written, error) && slurp(path) == disk && no_temp(dir),
+          "layer split: failure while streaming a later shard retains the prior file");
+    meta.stage_images[0].layer_lo = 25;
+    check(!session_file_write(path.string(), meta, id, written, error) && slurp(path) == disk,
+          "layer split: writer rejects a gap without replacing the file");
+
+    auto refused_without_change = [&](const fs::path& p, const SessionReadLimits& bound, const char* why) {
+        SavedConversation incumbent = split;
+        incumbent.live.ids[0] = incumbent.stage_images[0].live.ids[0] = 23;
+        auto expected = incumbent;
+        size_t bytes = 17;
+        SessionStatus st;
+        check(!session_file_read(p.string(), id, incumbent, bytes, error, bound, &st) &&
+              st.error == SessionError::invalid && error.find(why) != std::string::npos &&
+              bytes == 17 && same(incumbent, expected), why);
+    };
+    refused_without_change(path, {}, "stage count");
+    auto other_split = limits;
+    other_split.stage_limits[0].layer_range = std::make_pair(int64_t(25), int64_t(48));
+    refused_without_change(path, other_split, "layer range");
+    const auto legacy = dir / "legacy-single.bin";
+    auto single = split;
+    single.layer_hi = 48;
+    single.stage_images.clear();
+    check(session_file_write(legacy.string(), single, id, written, error) &&
+          session_file_read(legacy.string(), id, back, read, error) && same(single, back),
+          "layer split: legacy v1 still loads on a single-stage runtime");
+    refused_without_change(legacy, limits, "stage count");
+    auto narrow = limits;
+    narrow.stage_limits[0].max_kv_bytes[0][0] = 229;
+    refused_without_change(path, narrow, "exceeds this engine's limit");
+
+    constexpr size_t header = 64, trailer = 16;
+    uint64_t first_size = 0;
+    std::memcpy(&first_size, disk.data() + header, 8);
+    const size_t second = header + 8 + (size_t) first_size;
+    const auto damaged = dir / "staged-damaged.bin";
+    auto data = disk;
+    // Flip a K/V byte in the second shard. The last 16 payload bytes may carry the optional loop key.
+    data[data.size() - trailer - 64] ^= 1;
+    spit(damaged, data);
+    refused_without_change(damaged, limits, "checksum mismatch");
+
+    // Repair the outer length and hashes so the reader has to detect the missing/truncated shard itself.
+    auto repair = [&](std::vector<char>& d) {
+        const uint64_t payload_size = d.size() - header - trailer;
+        std::memcpy(d.data() + 32, &payload_size, 8);
+        const uint64_t h = session_hash64(d.data(), 56, 0);
+        std::memcpy(d.data() + 56, &h, 8);
+        const uint64_t ph = session_hash64(d.data() + header, payload_size, 0);
+        std::memcpy(d.data() + header + payload_size, &ph, 8);
+    };
+    for (size_t cut : {second, second + 100}) {
+        data = disk;
+        data.erase(data.begin() + cut, data.end() - trailer);
+        repair(data);
+        spit(damaged, data);
+        refused_without_change(damaged, limits, cut == second ? "payload ends early" : "exceeds the payload");
+    }
+    data = disk;
+    data[second + 8 + 21 * 8 + 8] ^= 1;   // the later shard's first live token
+    repair(data);
+    spit(damaged, data);
+    refused_without_change(damaged, limits, "inconsistent layer-split stage images");
+}
+
+std::vector<int64_t> v3_qsa_list(int64_t lo, int64_t hi, int64_t I) {
+    std::vector<int64_t> v;
+    for (int64_t l = lo; l < hi; ++l) if (l % I == I - 1) v.push_back(l);
+    return v;
+}
+
+SavedConversation v3_sample(int64_t n_layers, int64_t I, bool draft) {
+    SavedConversation s;
+    for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(200 + i);
+    s.geometry[1] = n_layers;
+    s.geometry[2] = I;
+    s.geometry[11] = 256;
+    s.layer_lo = 0; s.layer_hi = n_layers;
+    s.cvec = true;
+#ifdef STRATA_WITH_LOOP
+    s.loop_key = 12345;
+#endif
+    const auto qsa = v3_qsa_list(0, n_layers, I);
+    const size_t ng = (size_t) n_layers - qsa.size();
+    const size_t per_gdn = 12, per_tail = 4, per_dead = 3, per_block = 2, ple = 7;
+    auto make_cp = [&](size_t tokens, uint8_t seed, bool with_imgs) {
+        ConversationCheckpoint c;
+        for (size_t i = 0; i < tokens; ++i) c.ids.push_back(int32_t(1000 + i));
+        if (with_imgs) c.imgs.push_back({3, 0x1234567890abcdefull ^ seed});
+        c.gdn = bytes_of(ng * per_gdn, seed);
+        c.ple = bytes_of(ple, uint8_t(seed + 1));
+        c.tails = bytes_of(qsa.size() * per_tail, uint8_t(seed + 2));
+        c.dead = bytes_of(qsa.size() * per_dead, uint8_t(seed + 3));
+        c.block_pos = bytes_of(qsa.size() * per_block, uint8_t(seed + 4));
+        c.used = 42 + seed;
+        return c;
+    };
+    s.live = make_cp(32, 1, true);
+    s.checkpoints.push_back(make_cp(9, 2, true));
+    s.checkpoints[0].ids.assign(s.live.ids.begin(), s.live.ids.begin() + 9);
+    for (size_t q = 0; q < qsa.size(); ++q) {
+        ConversationKv kv;
+        kv.format = 2; kv.cells = 32; kv.heads = 2; kv.head_dim = 256; kv.page_size = 64;
+        kv.pooled_rows = 9; kv.idx_dim = 128;
+        kv.k = pattern(64 + q, uint8_t(q));
+        kv.v = pattern(48 + q, uint8_t(q + 10));
+        kv.k_scale = pattern(16, uint8_t(q + 20));
+        kv.v_scale = pattern(16, uint8_t(q + 30));
+        kv.pooled = pattern(32, uint8_t(q + 40));
+        s.kv.push_back(std::move(kv));
+    }
+    if (draft) {
+        ConversationKv kv;
+        kv.format = 2; kv.cells = 32; kv.heads = 2; kv.head_dim = 256; kv.page_size = 64;
+        kv.pooled_rows = 0; kv.idx_dim = 128;
+        kv.k = pattern(80, 77); kv.v = pattern(40, 78);
+        kv.k_scale = pattern(8, 79); kv.v_scale = pattern(8, 80);
+        s.kv.push_back(std::move(kv));
+    }
+    return s;
+}
+
+SavedConversation v3_split(const SavedConversation& full, const std::vector<int64_t>& cuts) {
+    const int64_t I = full.geometry[2], n_layers = full.geometry[1];
+    const auto all_qsa = v3_qsa_list(0, n_layers, I);
+    const size_t ng = (size_t) n_layers - all_qsa.size();
+    const bool has_draft = full.kv.size() == all_qsa.size() + 1;
+    const size_t per_gdn = full.live.gdn.size() / ng;
+    const size_t per_tail = full.live.tails.size() / all_qsa.size();
+    const size_t per_dead = full.live.dead.size() / all_qsa.size();
+    const size_t per_block = full.live.block_pos.size() / all_qsa.size();
+    auto gdn_ord = [&](int64_t l) { size_t n = 0; for (int64_t x = 0; x < l; ++x) if (x % I != I - 1) ++n; return n; };
+    auto qsa_ord = [&](int64_t l) { size_t n = 0; for (int64_t x = 0; x < l; ++x) if (x % I == I - 1) ++n; return n; };
+    auto append_cp = [&](const ConversationCheckpoint& src, ConversationCheckpoint& dst, int64_t lo, int64_t hi) {
+        dst.ids = src.ids; dst.imgs = src.imgs; dst.used = src.used;
+        for (int64_t l = lo; l < hi; ++l) {
+            if (l % I == I - 1) {
+                const size_t q = qsa_ord(l);
+                dst.tails.insert(dst.tails.end(), src.tails.begin() + q * per_tail, src.tails.begin() + (q + 1) * per_tail);
+                dst.dead.insert(dst.dead.end(), src.dead.begin() + q * per_dead, src.dead.begin() + (q + 1) * per_dead);
+                dst.block_pos.insert(dst.block_pos.end(), src.block_pos.begin() + q * per_block,
+                                     src.block_pos.begin() + (q + 1) * per_block);
+            } else {
+                const size_t g = gdn_ord(l);
+                dst.gdn.insert(dst.gdn.end(), src.gdn.begin() + g * per_gdn, src.gdn.begin() + (g + 1) * per_gdn);
+            }
+        }
+        dst.ple = src.ple;
+    };
+    SavedConversation root;
+    std::vector<SavedConversation> stages;
+    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+        SavedConversation st;
+        st.geometry = full.geometry; st.layer_lo = cuts[i]; st.layer_hi = cuts[i + 1];
+        st.cvec = full.cvec;
+#ifdef STRATA_WITH_LOOP
+        st.loop_key = full.loop_key;
+#endif
+        append_cp(full.live, st.live, cuts[i], cuts[i + 1]);
+        st.checkpoints.resize(full.checkpoints.size());
+        for (size_t c = 0; c < full.checkpoints.size(); ++c)
+            append_cp(full.checkpoints[c], st.checkpoints[c], cuts[i], cuts[i + 1]);
+        for (int64_t l = cuts[i]; l < cuts[i + 1]; ++l)
+            if (l % I == I - 1) st.kv.push_back(full.kv[qsa_ord(l)]);
+        if (i + 2 == cuts.size() && has_draft) st.kv.push_back(full.kv.back());
+        if (i == 0) root = std::move(st);
+        else stages.push_back(std::move(st));
+    }
+    root.stage_images = std::move(stages);
+    return root;
+}
+
+SessionReadLimits v3_stage_limits(const SavedConversation& full, int64_t lo, int64_t hi, bool draft) {
+    const int64_t I = full.geometry[2], n_layers = full.geometry[1];
+    const auto all_qsa = v3_qsa_list(0, n_layers, I);
+    const auto loc_qsa = v3_qsa_list(lo, hi, I);
+    const size_t ng = (size_t) n_layers - all_qsa.size();
+    const size_t per_gdn = full.live.gdn.size() / ng;
+    const size_t per_tail = full.live.tails.size() / all_qsa.size();
+    const size_t per_dead = full.live.dead.size() / all_qsa.size();
+    const size_t per_block = full.live.block_pos.size() / all_qsa.size();
+    const size_t local_ng = (size_t) (hi - lo) - loc_qsa.size();
+    SessionReadLimits l;
+    l.geometry = full.geometry;
+    l.layer_range = std::make_pair(lo, hi);
+    l.max_tokens = full.live.ids.size();
+    l.max_checkpoints = full.checkpoints.size();
+    l.max_kv_layers = loc_qsa.size() + (draft ? 1 : 0);
+    l.max_state_bytes = {local_ng * per_gdn, full.live.ple.size(), loc_qsa.size() * per_tail,
+                         loc_qsa.size() * per_dead, loc_qsa.size() * per_block};
+    l.max_kv_bytes.assign((size_t) l.max_kv_layers, {});
+    for (size_t q = 0; q < loc_qsa.size(); ++q) {
+        size_t gi = 0;
+        for (size_t x = 0; x < all_qsa.size(); ++x) if (all_qsa[x] == loc_qsa[q]) { gi = x; break; }
+        const auto& k = full.kv[gi];
+        l.max_kv_bytes[q] = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+    }
+    if (draft) {
+        const auto& k = full.kv.back();
+        l.max_kv_bytes[loc_qsa.size()] = {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()};
+    }
+    return l;
+}
+
+SessionReadLimits v3_limits_for(const SavedConversation& full, const std::vector<int64_t>& cuts) {
+    const bool has_draft = full.kv.size() == v3_qsa_list(0, full.geometry[1], full.geometry[2]).size() + 1;
+    const size_t nst = cuts.size() - 1;
+    auto lim = [&](size_t i) {
+        const bool draft = has_draft && i + 1 == nst;
+        return v3_stage_limits(full, cuts[i], cuts[i + 1], draft);
+    };
+    SessionReadLimits outer = lim(0);
+    for (size_t i = 1; i < nst; ++i) outer.stage_limits.push_back(lim(i));
+    return outer;
+}
+
+SessionReadLimits v3_limits_for_draft_stage(const SavedConversation& full, const std::vector<int64_t>& cuts,
+                                            size_t draft_stage) {
+    const bool has_draft = full.kv.size() == v3_qsa_list(0, full.geometry[1], full.geometry[2]).size() + 1;
+    const size_t nst = cuts.size() - 1;
+    auto lim = [&](size_t i) {
+        const bool draft = has_draft && i == draft_stage;
+        return v3_stage_limits(full, cuts[i], cuts[i + 1], draft);
+    };
+    SessionReadLimits outer = lim(0);
+    for (size_t i = 1; i < nst; ++i) outer.stage_limits.push_back(lim(i));
+    outer.draft_stage = has_draft ? (int64_t) draft_stage : -1;
+    return outer;
+}
+
+void test_v3_portable(const fs::path& dir, const SessionFileIdentity& base) {
+    (void) base;
+    const SavedConversation full = v3_sample(48, 4, true);
+    const std::vector<int64_t> c24{0, 24, 48}, c28{0, 28, 48}, c32{0, 32, 48};
+    const SavedConversation solo = full;
+    const SavedConversation split24 = v3_split(full, c24);
+    const SavedConversation split28 = v3_split(full, c28);
+    const SavedConversation split32 = v3_split(full, c32);
+
+    SessionConfig cfg;
+    cfg.engine_version = "0.1.93-hip"; cfg.backend = "hip"; cfg.kv = "fp16";
+    cfg.max_context = 262144; cfg.kv_resident = 1; cfg.mtp_window = 32;
+    cfg.kv_rot = false; cfg.rope = {1, 1000000.0, 1.0, 1.0, 262144.0, 0.0, 1.0, 32.0, 1.0};
+    cfg.cvec = 77; cfg.switches = {{"native_qsa", 1}, {"native_rope", 1}};
+    const uint64_t hip_cfg = session_config_fingerprint(cfg);
+    const uint64_t portable = session_portable_config_fingerprint(cfg);
+    const SessionFileIdentity hip{0x1111222233334444ull, hip_cfg, portable, 0xabcdef, "fp16", 262144};
+    cfg.engine_version = "0.1.93-cuda"; cfg.backend = "cuda";
+    const uint64_t cuda_cfg = session_config_fingerprint(cfg);
+    const uint64_t cuda_portable = session_portable_config_fingerprint(cfg);
+    const SessionFileIdentity cuda{hip.model, cuda_cfg, cuda_portable, hip.tokenizer, "fp16", 262144};
+    check(hip.portable == cuda.portable && hip.config != cuda.config &&
+          cuda.portable == session_portable_config_fingerprint(cfg),
+          "v3: portable identity ignores backend, legacy config does not (computed independently per backend)");
+    SessionConfig other = cfg; other.kv = "int8";
+    check(session_portable_config_fingerprint(other) != portable,
+          "v3: portable identity keeps the KV type strict");
+
+    SessionWriteOptions wo;
+    wo.portable = true;
+    size_t written = 0, read = 0;
+    std::string error;
+    const auto solo_path = dir / "v3-solo.bin";
+    check(session_file_write(solo_path.string(), solo, hip, written, error, wo), "v3: solo write by HIP identity");
+    {
+        const auto g = slurp(solo_path);
+        check(g.size() >= 128 && std::memcmp(g.data(), "STRSESS\x03", 8) == 0 &&
+              uint8_t(g[8]) == 3 && uint8_t(g[12]) == 128, "v3: header magic/version/size");
+    }
+    auto lim24 = v3_limits_for(full, c24);
+    auto lim_solo = v3_limits_for(full, {0, 48});
+    // : a v3 file without META must be refused before indexing the per-layer presence arrays.
+    {
+        const auto g = slurp(solo_path);
+        std::vector<char> tiny(128 + 16, 0);
+        std::memcpy(tiny.data(), g.data(), 128);
+        const uint64_t zero = 0;
+        std::memcpy(tiny.data() + 104, &zero, 8);
+        std::memcpy(tiny.data() + 112, &zero, 8);
+        const uint64_t hh = session_hash64(tiny.data(), 120, 0);
+        std::memcpy(tiny.data() + 120, &hh, 8);
+        const auto no_meta = dir / "v3-no-meta.bin";
+        spit(no_meta, tiny);
+        SavedConversation keep = solo;
+        keep.live.ids[0] = 7;
+        const auto expected = keep;
+        size_t b = 99;
+        SessionStatus st;
+        check(!session_file_read(no_meta.string(), cuda, keep, b, error, lim_solo, &st) &&
+              st.error == SessionError::invalid && b == 99 && same(keep, expected) &&
+              error.find("META") != std::string::npos,
+              "v3: refuses a file without META before indexing presence arrays, preserving destination");
+    }
+    // : META declaring state larger than the remaining payload is refused before allocating it.
+    {
+        auto data = slurp(solo_path);
+        const uint64_t huge = uint64_t(1) << 40;
+        const size_t per_gdn_offset = 128 + 24 + 160;
+        std::memcpy(data.data() + per_gdn_offset, &huge, 8);
+        const auto bloated = dir / "v3-bloated-meta.bin";
+        spit(bloated, data);
+        SavedConversation keep = solo;
+        keep.live.ids[0] = 7;
+        const auto expected = keep;
+        size_t b = 99;
+        SessionStatus st;
+        auto l = lim_solo;
+        uint64_t admitted = 0;
+        int calls = 0;
+        l.admit = [&](uint64_t n, std::string&) { admitted = n; ++calls; return true; };
+        const uint64_t file_bytes = (uint64_t) [&] { const auto g = slurp(bloated); return g.size(); }();
+        check(!session_file_read(bloated.string(), cuda, keep, b, error, l, &st) &&
+              st.error == SessionError::invalid && b == 99 && same(keep, expected) &&
+              error.find("payload") != std::string::npos && calls == 1 &&
+              admitted == session_read_peak_bytes(file_bytes),
+              "v3: mandatory payload check refuses declared state larger than remaining bytes before allocation");
+    }
+    // : the RAM floor is consulted before META vectors are allocated, so a floor exceeded by those vectors refuses
+    // immediately (before parsing META), with the destination untouched.
+    {
+        SavedConversation wide = solo;
+        wide.live.ids.resize(4096);
+        for (size_t i = 0; i < wide.live.ids.size(); ++i) wide.live.ids[i] = int32_t(i + 1);
+        wide.live.imgs.resize(512);
+        for (size_t i = 0; i < wide.live.imgs.size(); ++i) wide.live.imgs[i] = {int64_t(i), uint64_t(i) * 17 + 1};
+        const auto wide_path = dir / "v3-wide-meta.bin";
+        check(session_file_write(wide_path.string(), wide, hip, written, error, wo), "v3: wide-META write");
+        auto data = slurp(wide_path);
+        const int64_t wrong_tokens = 1;
+        std::memcpy(data.data() + 80, &wrong_tokens, 8);
+        const uint64_t hh = session_hash64(data.data(), 120, 0);
+        std::memcpy(data.data() + 120, &hh, 8);
+        const auto wide_bad = dir / "v3-wide-meta-tampered.bin";
+        spit(wide_bad, data);
+        SavedConversation keep = solo;
+        keep.live.ids[0] = 7;
+        const auto expected = keep;
+        size_t b = 99;
+        SessionStatus st;
+        auto l = v3_limits_for(wide, {0, 48});
+        uint64_t asked = 0;
+        int calls = 0;
+        const uint64_t file_bytes = (uint64_t) data.size();
+        l.admit = [&](uint64_t n, std::string& why) {
+            asked = n; ++calls;
+            why = "RAM floor exceeded by META vectors";
+            return false;
+        };
+        check(!session_file_read(wide_bad.string(), cuda, keep, b, error, l, &st) &&
+              st.error == SessionError::memory && b == 99 && same(keep, expected) &&
+              calls == 1 && asked == session_read_peak_bytes(file_bytes) &&
+              error.find("META vectors") != std::string::npos,
+              "v3: RAM floor exceeded by META vectors refuses before parsing META, preserving destination");
+    }
+    // : admission counts the reconstructed stage images (PLE and metadata replicated per stage).
+    {
+        auto l = lim24;
+        uint64_t asked = 0;
+        l.admit = [&](uint64_t n, std::string&) { asked = n; return true; };
+        SavedConversation rb;
+        const uint64_t file_bytes = (uint64_t) [&] { const auto g = slurp(solo_path); return g.size(); }();
+        check(session_file_read(solo_path.string(), cuda, rb, read, error, l) && same(split24, rb) &&
+              asked > session_read_peak_bytes(file_bytes),
+              "v3: RAM admission includes reconstructed stage images beyond the physical file size");
+    }
+    // : CoW checkpoints (state only in shared_payload) are measured and written through the ckpt_* accessors.
+    {
+        SavedConversation shared = solo;
+        ckpt_freeze_shared(shared.live);
+        for (auto& c : shared.checkpoints) ckpt_freeze_shared(c);
+        const auto shared_path = dir / "v3-shared.bin";
+        check(session_file_write(shared_path.string(), shared, hip, written, error, wo),
+              "v3: shared-payload (CoW) checkpoints pass the SAVE plan");
+        SavedConversation rb;
+        check(session_file_read(shared_path.string(), cuda, rb, read, error, lim_solo) && same(solo, rb),
+              "v3: shared-payload (CoW) checkpoints round trip bit-exactly");
+    }
+    SavedConversation back;
+    check(session_file_read(solo_path.string(), cuda, back, read, error, lim24) && read == written &&
+          same(split24, back), "v3: solo -> s24 read by CUDA is bit-exact by logical layer");
+    check(session_file_read(solo_path.string(), cuda, back, read, error, lim_solo) && same(solo, back),
+          "v3: solo -> solo read by CUDA is bit-exact");
+
+    const auto s24_path = dir / "v3-s24.bin";
+    wo.portable = true;
+    check(session_file_write(s24_path.string(), split24, hip, written, error, wo), "v3: s24 staged write");
+    {
+        const auto g = slurp(s24_path);
+        check(g.size() >= 128 && std::memcmp(g.data(), "STRSESS\x03", 8) == 0, "v3: s24 file is v3");
+    }
+    auto lim28 = v3_limits_for(full, c28);
+    check(session_file_read(s24_path.string(), cuda, back, read, error, lim28) && same(split28, back),
+          "v3: s24 -> s28 read by CUDA is bit-exact by logical layer");
+    auto lim32 = v3_limits_for(full, c32);
+    check(session_file_read(s24_path.string(), cuda, back, read, error, lim32) && same(split32, back),
+          "v3: s24 -> s32 read by CUDA is bit-exact by logical layer");
+    {
+        SavedConversation expected_first = split24;
+        ConversationKv draft_kv = std::move(expected_first.stage_images[0].kv.back());
+        expected_first.stage_images[0].kv.pop_back();
+        expected_first.kv.push_back(std::move(draft_kv));
+        auto lim_draft_first = v3_limits_for_draft_stage(full, c24, 0);
+        check(session_file_read(s24_path.string(), cuda, back, read, error, lim_draft_first) && same(expected_first, back),
+              "v3: DRAF/MTP K/V redirects to the first requested stage");
+    }
+    check(session_file_read(s24_path.string(), cuda, back, read, error, lim_solo) && same(solo, back),
+          "v3: s24 -> solo read by CUDA is bit-exact");
+
+    const auto s28_path = dir / "v3-s28.bin";
+    check(session_file_write(s28_path.string(), split28, hip, written, error, wo), "v3: s28 staged write by HIP");
+    check(session_file_read(s28_path.string(), cuda, back, read, error, lim_solo) && same(solo, back),
+          "v3: s28(HIP) -> solo(CUDA) accepted and bit-exact");
+    check(session_file_read(s28_path.string(), cuda, back, read, error, lim24) && same(split24, back),
+          "v3: s28 -> s24 read by CUDA is bit-exact");
+
+    // Environment default selects v3 write without options.portable.
+    const auto s32_path = dir / "v3-s32-env.bin";
+    set_env("STRATA_STRSESS_PORTABLE", "1");
+    SessionWriteOptions env_wo;
+    const bool wrote_env = session_file_write(s32_path.string(), split32, cuda, written, error, env_wo);
+    set_env("STRATA_STRSESS_PORTABLE", "");
+    check(wrote_env && std::memcmp(slurp(s32_path).data(), "STRSESS\x03", 8) == 0,
+          "v3: STRATA_STRSESS_PORTABLE=1 selects v3 by default");
+    check(session_file_read(s32_path.string(), hip, back, read, error, lim24) && same(split24, back),
+          "v3: s32 -> s24 portable round trip");
+    //  (SAVE flow): the async writer with default options honors the same format selection as the sync SAVE.
+    {
+        const auto async_path = dir / "v3-s32-async.bin";
+        set_env("STRATA_STRSESS_PORTABLE", "1");
+        SessionAsyncWriter writer;
+        SessionWriteOptions default_wo;
+        check(writer.start(async_path.string(), split32, cuda, default_wo), "v3: async SAVE starts with default options");
+        size_t ab = 0;
+        std::string ae;
+        const bool aok = writer.wait(ab, ae);
+        set_env("STRATA_STRSESS_PORTABLE", "");
+        check(aok && memcmp(slurp(async_path).data(), "STRSESS\x03", 8) == 0,
+              "v3: async SAVE writes the v3 magic under STRATA_STRSESS_PORTABLE=1");
+        const auto async_v2_path = dir / "v2-s32-async.bin";
+        SessionAsyncWriter writer_v2;
+        check(writer_v2.start(async_v2_path.string(), split32, cuda, SessionWriteOptions{}),
+              "v2: async SAVE starts with default options");
+        size_t vb = 0;
+        std::string ve;
+        const bool vok = writer_v2.wait(vb, ve);
+        const auto vdata = slurp(async_v2_path);
+        check(vok && vdata.size() >= 12 && memcmp(vdata.data(), "STRSESS\x01", 8) == 0 && (uint8_t) vdata[8] == 2,
+              "v2: async SAVE writes STRSESS v2 by default on a layer split when portable is off");
+    }
+
+    // Explicit refusals: another model, KV type, head_dim, corrupted or truncated blob.
+    auto refused = [&](const fs::path& p, const SessionFileIdentity& rid, const SessionReadLimits& lim,
+                       const char* needle, const char* label) {
+        SavedConversation keep = full;
+        keep.live.ids[0] = 7;
+        const auto expected = keep;
+        size_t b = 99;
+        SessionStatus st;
+        const bool ok = session_file_read(p.string(), rid, keep, b, error, lim, &st);
+        check(!ok && st.error == SessionError::invalid && b == 99 && same(keep, expected) &&
+              (needle == nullptr || error.find(needle) != std::string::npos), label);
+    };
+    auto bad = hip; bad.model ^= 1;
+    refused(solo_path, bad, lim_solo, "model", "v3: refuses another model");
+    auto bad_kv = cuda; bad_kv.kv_type = "int8";
+    refused(solo_path, bad_kv, lim_solo, "kv_type", "v3: refuses another kv_type");
+    auto bad_geo = lim_solo;
+    bad_geo.geometry->at(11) = 128;
+    refused(solo_path, cuda, bad_geo, "head_dim", "v3: refuses another head_dim");
+    auto bad_port = cuda; bad_port.portable ^= 1;
+    refused(solo_path, bad_port, lim_solo, "portable", "v3: refuses another portable config fingerprint");
+    auto bad_ctx = cuda; bad_ctx.max_context = 131072;
+    refused(solo_path, bad_ctx, lim_solo, "max_context", "v3: refuses another max_context");
+    auto bad_tok = cuda; bad_tok.tokenizer ^= 1;
+    refused(solo_path, bad_tok, lim_solo, "tokenizer", "v3: refuses another tokenizer with identical weights");
+
+    auto data = slurp(solo_path);
+    const auto damaged = dir / "v3-damaged.bin";
+    data[data.size() / 2] ^= 1;
+    spit(damaged, data);
+    refused(damaged, cuda, lim_solo, nullptr, "v3: refuses a corrupted payload");
+    data = slurp(solo_path);
+    data.resize(data.size() - 40);
+    const auto truncated = dir / "v3-truncated.bin";
+    spit(truncated, data);
+    refused(truncated, cuda, lim_solo, nullptr, "v3: refuses a truncated blob");
+    check(no_temp(dir), "v3: no temporary files left behind");
 }
 } // namespace
 
@@ -182,6 +755,8 @@ int main() {
         check(g.size() == kGoldenSize && h == kGoldenHash, "golden: the fixed sample's file bytes are unchanged");
     }
     check(written == fs::file_size(good), "write reports the file size");
+    test_layer_split(dir, id);
+    test_v3_portable(dir, id);
     check(no_temp(dir), "no temporary left behind");
     {
         SavedConversation back;
@@ -219,6 +794,26 @@ int main() {
     }
 
     const std::vector<char> image = slurp(good);
+    //  : the transactional write - a failure after the rename puts the previous file back, and a
+    // successful write leaves neither temporary nor kept file behind
+    {
+        const fs::path p = dir / "trans.bin";
+        const std::vector<char> old(10, 'q');
+        spit(p, old);
+        SessionWriteOptions opt;
+        opt.fault = [](const char* step) { return std::string(step) == "dir_flush" ? EIO : 0; };
+        SessionStatus st;
+        const bool ok = session_file_write(p.string(), original, id, written, error, opt, &st);
+#ifdef _WIN32
+        check(!ok && st.published, "transactional: Windows reports the move as published (no folder flush to roll back)");
+#else
+        check(!ok && !st.published && st.rolled_back, "transactional: a folder flush failure rolls back");
+        check(slurp(p) == old, "transactional: the previous file is back at its name");
+#endif
+        check(no_temp(dir), "transactional: no temporary or kept file left after the failure");
+        check(session_file_write(p.string(), original, id, written, error) && no_temp(dir),
+              "transactional: a successful write leaves nothing behind");
+    }
     // truncation at every structural boundary and in the middle
     for (size_t cut : {size_t(0), size_t(7), size_t(63), size_t(64), size_t(65), size_t(200), image.size() / 2,
                        image.size() - 17, image.size() - 16, image.size() - 8, image.size() - 1}) {
@@ -244,7 +839,7 @@ int main() {
     // wrong version: header field patched and header hash recomputed so only the version differs
     {
         auto d = image;
-        uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
+        uint32_t v = 3; std::memcpy(d.data() + 8, &v, 4);
         const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
         const fs::path p = dir / "ver.bin"; spit(p, d);
         check(rejects(p, id, "version"), "unknown version rejected");
@@ -270,12 +865,12 @@ int main() {
         check(!session_file_read((dir / "absent.bin").string(), id, keep, b, error), "missing read fails");
         check(same(keep, original), "failed read does not modify the destination");
     }
-    // layer-split images are not written; no file appears
+    // Unseparated checkpoint stage parts are refused; no file appears.
     {
         SavedConversation split = sample();
         split.live.stage_parts.push_back(checkpoint(1, 9));
         const fs::path p = dir / "split.bin";
-        check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
+        check(!session_file_write(p.string(), split, id, written, error), "unseparated checkpoint stage parts refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
     }
     // a write into a missing directory fails cleanly
@@ -384,6 +979,12 @@ int main() {
         check(differs([](SessionConfig& d) { d.cvec = 7; }), "control vectors enter the config");
         check(differs([](SessionConfig& d) { d.switches[0].second = 1; }), "a switch value enters the config");
         check(differs([](SessionConfig& d) { d.switches.push_back({"X", 0}); }), "the switch list enters the config");
+        // split serving across builds: the same backend never needs a note, another one is named in the log, and the
+        // hand-over rule is a decision of its own (today every pair is allowed, the reader still checks the rest)
+        check(split_backend_note("hip", "hip").empty(), "same backend: no split note");
+        check(!split_backend_note("hip", "cuda").empty(), "another backend: the split note says it");
+        check(split_backend_note("hip", "cuda").find("cuda") != std::string::npos, "the note names the reader's backend");
+        check(split_handover_backends_compatible("hip", "cuda"), "a split pair may hand over across backends");
         // field boundaries: ("ab","c") and ("a","bc") hash differently
         SessionIdentityBuilder x(1), y(1);
         x.str("ab", "c"); y.str("a", "bc");
@@ -583,7 +1184,13 @@ int main() {
                              Case{"write", EIO, SessionError::io, false},
                              Case{"file_flush", EIO, SessionError::io, false},
                              Case{"rename", EACCES, SessionError::io, false},
-                             Case{"dir_flush", EIO, SessionError::io, true}}) {
+#ifndef _WIN32
+                             //  : a folder flush that fails after the rename is rolled back
+                             Case{"dir_flush", EIO, SessionError::io, false}
+#else
+                             Case{"dir_flush", EIO, SessionError::io, true}
+#endif
+                             }) {
             spit(p, old);
             SessionWriteOptions opt;
             const std::string want = c.step;
@@ -597,7 +1204,11 @@ int main() {
                 check(slurp(p) == image && error.find("replaced") != std::string::npos,
                       "fault: after a published failure the new file is there and the error says so");
             } else {
-                check(slurp(p) == old, "fault: a failure before the rename keeps the old file");
+                check(slurp(p) == old, "fault: a failure before the rename (or rolled back) keeps the old file");
+                if (std::string(c.step) == "dir_flush") {
+                    check(st.rolled_back && error.find("put back") != std::string::npos,
+                          "fault: the folder flush failure says the previous file was put back");
+                }
             }
             check(no_temp(dir), "fault: no temporary left behind");
         }
@@ -815,10 +1426,213 @@ int main() {
         check(!fs::is_symlink(link) && slurp(link) == image, "the link was replaced by the file");
         check(slurp(target) == std::vector<char>(7, 't'), "the link's target is untouched");
         struct stat st {};
-        check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
+        check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == kSessionFileMode, "the session file is mode 0640");
     }
 #endif
 
+    // : one file per batch slot - N conversations of their own, each round-tripped exactly and never mixed.
+    // A slot's file is an image of that slot's session alone (its own tokens, checkpoints and K/V), written and
+    // read with the same calls the live session's file uses, so a restore into slot b gives b its conversation back.
+    {
+        constexpr int kSlots = 4;
+        std::vector<SavedConversation> slot_meta(kSlots);
+        std::vector<std::vector<std::vector<uint8_t>>> slot_kv(kSlots);   // the bytes each slot's sources give
+        for (int b = 0; b < kSlots; ++b) {
+            SavedConversation m;
+            m.geometry = original.geometry;
+            m.layer_lo = original.layer_lo; m.layer_hi = original.layer_hi;
+            m.cvec = (b % 2) == 1;
+            m.live = checkpoint(100 + (size_t) b * 7, uint8_t(10 + b));   // each slot holds another conversation
+            m.checkpoints.push_back(checkpoint((size_t) b + 1, uint8_t(20 + b)));
+            slot_meta[b] = std::move(m);
+            for (const ConversationKv& k : original.kv) {
+                const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (const ConversationBuffer* part : parts) {
+                    std::vector<uint8_t> v(part->size());
+                    if (!v.empty() && !part->read(v.data(), 0, v.size())) check(false, "slots: source read");
+                    for (uint8_t& x : v) x = uint8_t(x + b);   // the slot's own bytes: a shifted copy, same sizes
+                    slot_kv[b].push_back(std::move(v));
+                }
+            }
+        }
+        auto sources_of = [&](int b) {
+            std::vector<SessionKvSource> out;
+            size_t i = 0;
+            for (const ConversationKv& k : original.kv) {
+                SessionKvSource src;
+                src.format = k.format; src.cells = k.cells; src.heads = k.heads; src.head_dim = k.head_dim;
+                src.page_size = k.page_size; src.pooled_rows = k.pooled_rows; src.idx_dim = k.idx_dim;
+                for (size_t part = 0; part < 5; ++part) src.sizes[part] = slot_kv[b][i++].size();
+                const size_t first = i - 5;
+                src.read = [&slot_kv, b, first](size_t part, size_t offset, void* dst, size_t n) {
+                    const std::vector<uint8_t>& v = slot_kv[b][first + part];
+                    if (offset > v.size() || n > v.size() - offset) return false;
+                    std::memcpy(dst, v.data() + offset, n);
+                    return true;
+                };
+                out.push_back(std::move(src));
+            }
+            return out;
+        };
+        std::vector<fs::path> files;
+        for (int b = 0; b < kSlots; ++b) {
+            const fs::path p = dir / ("slot-" + std::to_string(b) + ".bin");
+            files.push_back(p);
+            check(session_file_write(p.string(), slot_meta[b], sources_of(b), id, written, error),
+                  "slots: each slot's file is written");
+        }
+        for (int b = 0; b < kSlots; ++b) {
+            SavedConversation back;
+            size_t n = 0;
+            check(session_file_read(files[b].string(), id, back, n, error), "slots: each slot's file reads");
+            check(back.live.ids == slot_meta[b].live.ids && back.live.gdn == slot_meta[b].live.gdn &&
+                  back.cvec == slot_meta[b].cvec, "slots: a slot reads its own conversation back");
+            for (int c = 0; c < kSlots; ++c)
+                if (c != b) check(back.live.ids != slot_meta[c].live.ids, "slots: never another slot's conversation");
+            bool own = back.kv.size() == original.kv.size();
+            for (size_t j = 0; own && j < back.kv.size(); ++j) {
+                const std::array<const ConversationBuffer*, 5> parts = {&back.kv[j].k, &back.kv[j].v,
+                                                                       &back.kv[j].k_scale, &back.kv[j].v_scale,
+                                                                       &back.kv[j].pooled};
+                for (size_t part = 0; part < 5 && own; ++part) {
+                    const std::vector<uint8_t>& want = slot_kv[b][j * 5 + part];
+                    std::vector<uint8_t> got(want.size());
+                    own = parts[part]->size() == want.size() &&
+                          (want.empty() || (parts[part]->read(got.data(), 0, got.size()) && got == want));
+                }
+            }
+            check(own, "slots: the K/V read back is the slot's own bytes");
+        }
+        // a slot's file written twice gives the same bytes, and two slots' files differ
+        const fs::path again = dir / "slot-1-again.bin";
+        check(session_file_write(again.string(), slot_meta[1], sources_of(1), id, written, error),
+              "slots: a slot's file is written again");
+        check(slurp(again) == slurp(files[1]), "slots: a slot's file is deterministic");
+        check(slurp(files[0]) != slurp(files[1]) && slurp(files[1]) != slurp(files[2]),
+              "slots: two slots' files differ");
+    }
+    //  : host-only background writer.  The same bytes as the synchronous write, progress and phases
+    // reported from the writer thread, injected failures at each step, cooperative cancellation before the
+    // rename, and the destructor joining a cancelled write (no detached thread, no temporary left).
+    {
+        const fs::path p = dir / "async.bin";
+        SessionAsyncWriter w;
+        std::mutex pmu;
+        std::vector<std::pair<uint64_t, uint64_t>> reports;
+        std::vector<std::string> phases;
+        std::thread::id writer_thread{};
+        const std::thread::id main_thread = std::this_thread::get_id();
+        SessionWriteOptions opt;
+        opt.progress = [&](uint64_t done, uint64_t total) {
+            std::lock_guard<std::mutex> lk(pmu);
+            reports.emplace_back(done, total);
+            writer_thread = std::this_thread::get_id();
+        };
+        opt.phase = [&](const char* phase, uint64_t) {
+            std::lock_guard<std::mutex> lk(pmu);
+            phases.emplace_back(phase ? phase : "");
+        };
+        check(w.start(p.string(), original, id, opt), "async: start succeeds");
+        size_t n = 0;
+        std::string e;
+        SessionStatus st;
+        check(w.wait(n, e, &st), "async: wait succeeds");
+        check(w.state() == SessionWriteState::succeeded && w.done(), "async: state succeeded and done");
+        check(st.error == SessionError::none && st.published && !st.rolled_back, "async: status published");
+        check(n == image.size() && slurp(p) == image, "async: bytes equal the synchronous deterministic file");
+        check(w.bytes_done() == w.bytes_total() && w.bytes_total() == n, "async: bytes counters end at the total");
+        check(w.phase() == "publish", "async: last phase is publish");
+        bool saw_flush = false, saw_publish = false, monotonic = true;
+        uint64_t last = 0;
+        for (const auto& r : reports) {
+            monotonic = monotonic && r.first >= last && r.first <= r.second;
+            last = r.first;
+        }
+        for (const auto& ph : phases) {
+            saw_flush = saw_flush || ph == "flush";
+            saw_publish = saw_publish || ph == "publish";
+        }
+        check(!reports.empty() && monotonic && reports.back().first == n && reports.front().first == 0,
+              "async: progress starts at 0, is monotonic and ends at the total");
+        check(saw_flush && saw_publish, "async: blocking phases announced before they start");
+        check(writer_thread != main_thread, "async: callbacks run on the writer thread");
+        check(no_temp(dir), "async: no temporary left behind");
+    }
+    // a second start while the first is running is refused (a small paused write by a large sample is enough:
+    // poll the state at once; if it already finished the retry is allowed, so only assert never two at once)
+    {
+        const fs::path p = dir / "async-once.bin";
+        SessionAsyncWriter w;
+        check(w.start(p.string(), original, id), "async once: first start");
+        const SessionWriteState s0 = w.state();
+        if (s0 == SessionWriteState::running) check(!w.start((dir / "async-two.bin").string(), original, id),
+                                                    "async once: a running writer refuses another start");
+        size_t n = 0;
+        std::string e;
+        check(w.wait(n, e), "async once: first finishes");
+    }
+    // injected failures at every step: no success, typed error, no temporary, old file kept unless published
+    for (const char* step : {"write", "file_flush", "rename", "dir_flush"}) {
+        const fs::path p = dir / (std::string("async-fail-") + step + ".bin");
+        const std::vector<char> old_bytes = {'o', 'l', 'd'};
+        spit(p, old_bytes);
+        SessionAsyncWriter w;
+        SessionWriteOptions opt;
+        opt.fault = [step](const char* which) { return which && std::strcmp(which, step) == 0 ? EIO : 0; };
+        check(w.start(p.string(), original, id, opt), "async fault: start");
+        size_t n = 0;
+        std::string e;
+        SessionStatus st;
+        check(!w.wait(n, e, &st), "async fault: write fails");
+        check(w.state() == SessionWriteState::failed, "async fault: state failed");
+        check(st.error == SessionError::io && !e.empty(), "async fault: typed io error with a message");
+        check(no_temp(dir), "async fault: no temporary left behind");
+        if (std::strcmp(step, "dir_flush") != 0)
+            check(slurp(p) == old_bytes && !st.published, "async fault: old file kept before publication");
+        else if (st.published)
+            check(slurp(p) == image, "async fault: post-rename failure reports published and the new file");
+        else
+            check(slurp(p) == old_bytes, "async fault: post-rename rollback keeps the old file");
+    }
+    // cooperative cancellation before the rename: old file kept, temporary removed, state cancelled
+    {
+        const fs::path p = dir / "async-cancel.bin";
+        const std::vector<char> old_bytes = {'o', 'l', 'd'};
+        spit(p, old_bytes);
+        SessionAsyncWriter w;
+        SessionAsyncWriter* wp = &w;
+        SessionWriteOptions opt;
+        opt.progress = [wp](uint64_t, uint64_t) { wp->cancel(); };
+        check(w.start(p.string(), original, id, opt), "async cancel: start");
+        size_t n = 0;
+        std::string e;
+        SessionStatus st;
+        check(!w.wait(n, e, &st), "async cancel: write fails");
+        check(w.state() == SessionWriteState::cancelled, "async cancel: state cancelled");
+        check(e.find("cancel") != std::string::npos && !st.published, "async cancel: cancelled before publication");
+        check(slurp(p) == old_bytes && no_temp(dir), "async cancel: old file kept and no temporary");
+    }
+    // scope end runs the destructor on a cancelled write: it joins, never leaves a detached writer or a file
+    {
+        const fs::path p = dir / "async-dtor.bin";
+        SessionAsyncWriter w;
+        SessionAsyncWriter* wp = &w;
+        SessionWriteOptions opt;
+        opt.progress = [wp](uint64_t, uint64_t) { wp->cancel(); };
+        check(w.start(p.string(), original, id, opt), "async destructor: start");
+    }
+    check(!fs::exists(dir / "async-dtor.bin") && no_temp(dir), "async destructor: cancelled write left no file");
+    // the RAM preflight accounts for the full host K/V snapshot when kv_bytes is set
+    {
+        SessionSaveLive base;
+        base.state_bytes = 1000;
+        base.tokens = 10;
+        base.kv_layers = 1;
+        SessionSaveLive with_kv = base;
+        with_kv.kv_bytes = uint64_t(1) << 20;
+        check(session_save_peak_bytes(nullptr, with_kv) == session_save_peak_bytes(nullptr, base) + (uint64_t(1) << 20),
+              "save peak includes the full K/V snapshot bytes");
+    }
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

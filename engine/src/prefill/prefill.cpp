@@ -1,6 +1,10 @@
 #include "../prefill/terminal.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
+#include <mutex>
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
@@ -17,6 +21,7 @@
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/lm_stage_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
+#include "strata/prefill/stage_window.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -123,6 +128,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
+#include "strata/prefill/mi50_expfused_plan.hpp"   // STRATA_MI50_EXPFUSED opt-in rule (pure)
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/prefill/routed_stream.hpp"
@@ -135,6 +141,39 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 }  // namespace strata::kernels
 
 namespace {
+// STRATA_MI50_EXPFUSED=1 (default OFF): opt-in fused MoE expert prefill on gfx906/MI50 only.  The existing
+// int8 dot-product kernels (native_expert_i8, strata_dp4a -> __builtin_amdgcn_sdot4 on gfx906) are selected
+// when the pure rule accepts the runtime device, chunk size, format pair and widths; everywhere else
+// (flag OFF, gfx1100, CUDA, T < 64, unsupported dtype/shape) the current path below is untouched.
+bool mi50_expfused_layer_on(int64_t T, int gu_type, int d_type, int64_t K, int64_t N) {
+#if defined(STRATA_HIP_GFX906)
+    static const bool flag = strata::prefill::mi50_expfused::flag_on(std::getenv("STRATA_MI50_EXPFUSED"));
+    if (!flag) return false;
+    // Explicit kill switch: STRATA_EXPERT_I8=0 keeps the int8/dot4 path disabled even with this flag on.
+    if (strata::kernels::i8_switch_parse(std::getenv("STRATA_EXPERT_I8")) == 0) return false;
+    constexpr int kMaxDev = 64;
+    static std::mutex mu;
+    static char gcn[kMaxDev][64] = {};
+    static bool done[kMaxDev] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDev) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (!done[dev]) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) std::snprintf(gcn[dev], sizeof(gcn[dev]), "%s", p.gcnArchName);
+        else (void) cudaGetLastError();
+        done[dev] = true;
+    }
+    if (!strata::prefill::mi50_expfused::selected(true, "1", gcn[dev], T, gu_type, d_type, K, N)) return false;
+    return true;
+#else
+    (void) T; (void) gu_type; (void) d_type; (void) K; (void) N;
+    return false;
+#endif
+}
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
 // (sm120_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
@@ -3000,9 +3039,27 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
 #endif
-    if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
-        err = "prefill: the stage's layer range is wrong";
+    // The stage's layer window (prefill/stage_window.hpp): the range this path runs and whether it is the
+    // --layer-range DIAGNOSTIC window (a single-GPU run holding [lb, le) and nothing else, generate.cpp).  A caller
+    // that set no stage is the whole model, so the NativeDense arena's range is its stage there; a range a caller set
+    // (a layer split's set_stage, or the window's own) is never narrowed.  le == n_layers stays `next_ == nullptr`.
+    // The window flag is what generate.cpp said (set_window), never the arena's range: the arena is 0-based for a
+    // window starting at layer 0 (0:8 was refused) and is a split's first stage too (0:split_at[0]).
+    int arena_lb = -1, arena_le = -1;
+    strata::core::NativeDense::layer_range(arena_lb, arena_le);
+    const strata::prefill::stage_window::Window win = strata::prefill::stage_window::resolve(
+        {stage_lb_, stage_le_, next_ != nullptr, stage_window_flag_, arena_lb, arena_le}, g.n_layers);
+    stage_lb_ = win.lb;
+    stage_le_ = win.le;
+    stage_window_ = win.diagnostic;
+    // At init() time a later --layer-split stage (stage_lb_ > 0 && !stage_window_) does not yet hold hand_in_
+    // (hand_in_ is attached per chunk at run time).  Pass true for non-window lb > 0 stages so multi-GPU splits init;
+    // stage_window::check keeps enforcing the diagnostic/split contract in unit tests and at runtime.
+    const bool init_hand_in = hand_in_ != nullptr || (stage_lb_ > 0 && !stage_window_);
+    if (const std::string why = strata::prefill::stage_window::check(stage_lb_, stage_le_, next_ != nullptr, stage_window_,
+                                                                   g.n_layers, init_hand_in);
+        !why.empty()) {
+        err = "prefill: " + why;
         return false;
     }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
@@ -4373,7 +4430,7 @@ int64_t Prefill::short_read_default(int64_t base) {
 void Prefill::set_card_expert_share(int64_t resident_slots, int64_t total_pairs, double blob_mb, double link_gbps, int pool_workers) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     int dev = 0;
-    cudaDeviceProp prop;
+    cudaDeviceProp prop{};   // value-initialized: got is false when either call fails, but the compiler cannot see that
     const bool got = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
     g_sp_sm = got ? prop.multiProcessorCount : 0;
     g_sp_cc_major = got ? prop.major : 0;
@@ -5119,6 +5176,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::ModelGeometry& g = *m.g;
     if (m.ss == nullptr || m.ss->meta_only) {
         err = "prefill: cannot run on a metadata-only session";
+        return false;
+    }
+    if (stage_lb_ > 0 && !stage_window_ && hand_in_ == nullptr) {
+        err = "prefill: the stage's layer range is wrong: a stage that starts after layer 0 needs the previous "
+              "stage's rows (or is the --layer-range diagnostic window)";
         return false;
     }
     if (m.borrowed) m.pp_tracker.note_workspace_active();
@@ -8487,8 +8549,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // under it (average rows per expert, over the experts that have rows) runs on the grouped kernels in the same groups, from it up on the int8
                             // kernel.  A pair the grouped kernels do not have, or a group whose scratch would not fit the layer's GU rows, keeps the floor.
                             const int i8_fr = i8_same ? strata::kernels::native_expert_i8_few_rows_limit() : 0;
-                            i8_l = i8_same && strata::kernels::native_expert_i8_prompt(i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : i8_rows / i8_groups);
-                            if (i8_l && i8_fr > 0 && strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts)) {
+                            const bool mi50_expf = i8_same && mi50_expfused_layer_on((int64_t) T, f.gu_type, f.d_type, (int64_t) f.n_embd, (int64_t) f.n_ff) &&
+                                                   strata::kernels::native_expert_i8_supported(i8_L);
+                            if (mi50_expf) {
+                                static std::atomic<bool> mi50_logged{false};
+                                if (!mi50_logged.exchange(true, std::memory_order_relaxed))
+                                    std::fprintf(stderr, "strata prefill: MI50 fused MoE experts active on gfx906 (STRATA_MI50_EXPFUSED=1; dot4 wave64 path)\n");
+                            }
+                            i8_l = i8_same && (mi50_expf || strata::kernels::native_expert_i8_prompt(i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : i8_rows / i8_groups));
+                            if (i8_l && !mi50_expf && i8_fr > 0 && strata::kernels::i8_fewrows_takes(i8_fr, i8_rows, i8_experts)) {
                                 int64_t max_rows = 0;   // the most rows one group of the walk launches with
                                 for (size_t j = 0; j < order.size(); j += (size_t) MMQ_GROUP) {
                                     const size_t je = std::min(order.size(), j + (size_t) MMQ_GROUP) - 1;
@@ -12078,6 +12147,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
 
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
+    if (stage_lb_ > 0 && !stage_window_ && depth == 0 && given_super == nullptr && hand_in_ == nullptr) {
+        err = "prefill: the stage's layer range is wrong: a stage that starts after layer 0 needs the previous "
+              "stage's rows (or is the --layer-range diagnostic window)";
+        return false;
+    }
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
@@ -13657,6 +13731,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         if (q->impl_ && q->impl_->ss && q->impl_->ss->shared_kv &&
             !core::shared_kv_prepare_write(*q->impl_->ss, pos0, n, (void*) q->impl_->cs, err))
             return false;
+    }
+    // A DIAGNOSTIC WINDOW (--layer-range: this stage holds [lb, le) of the model and nothing else) runs the tokens in
+    // one chunk, the whole prompt at once.  Its per-layer state is carved for its layers only (the session), but the
+    // chunked path's per-chunk K/V and PLE history are sized by the chunk, and a window's chunk is the prompt: a
+    // smaller --prefill chunk cuts the prompt into chunks whose later ones read a history the earlier ones wrote -
+    // fine - but the window has no layer outside it to absorb the positions that do not fit, and the run's whole
+    // point is the residual after [lb, le) for every position.  force_chunk is the path's own switch for that (it
+    // also tells the layer-major walk that the cut is not its to plan).  A prompt longer than the buffers is refused
+    // here with its sizes: a window read in several chunks is not the window's residual for every position, and
+    // running it anyway would report a dump under the window's name.
+    if (stage_window_ && n > 0 && hand_in_ == nullptr) {
+        if (n > chunk()) {
+            err = "prefill: the --layer-range window reads the prompt in one chunk, and " + std::to_string((long long) n) +
+                  " tokens do not fit the " + std::to_string((long long) chunk()) + " the prompt buffers hold (raise --prefill)";
+            return false;
+        }
+        if (force_chunk_ <= 0) force_chunk(n, true, false);
     }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     constexpr bool lm_hip = true;

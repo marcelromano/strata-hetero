@@ -3680,10 +3680,24 @@ void launch_check() {
 // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
 // column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
+// The wave64 layout below is gfx906's: the gfx1100 code object of the fat build is wave32 and uses the CUDA layout
+// (STRATA_WAVE_MMVQ is a no-op on a wave32 device).  Decided per device (ordinal).
+static bool wave_ok() {
+    static int ok[64] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906") && p.warpSize == 64) ? 1 : -1;
+    }
+    return ok[dev] > 0;
+}
 template<typename F, int NCOLS, int R>
 __launch_bounds__(256)
 __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx906__)
     constexpr int BPIW = 64 / F::T;
     static_assert(64 % F::T == 0, "a block's threads must tile the wavefront");
     const int lane = int(threadIdx.x) & 63;
@@ -3710,9 +3724,13 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
         for (int i = 0; i < R; ++i) {
             float v = tmp[j][i];
 #pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off);
             if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
         }
+#else
+    // the gfx1100 code object (wave32) never launches this 64-lane kernel (wave_ok() is false there)
+    (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
+#endif
 }
 template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -3773,7 +3791,7 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
     }
 }
 #define STRATA_WAVE_MMVQ(...) \
-    if (!g_wave_off) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
+    if (!g_wave_off && wave_ok()) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
 #else
 #define STRATA_WAVE_MMVQ(...)
 #endif
@@ -5949,7 +5967,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     const int max_pair =
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED
         strata::core::kqp_amd_wmma_dense() ? 128 :
         ((strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec()) ? 16 : 8);
 #else
@@ -5966,14 +5984,18 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED
     if (ncols >= 4 && strata::core::kqp_amd_wmma_dense()) {
         if (dense_i8_tc_mmvq_pair_exact_r97(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) {
             launch_check();
             return true;
         }
     }
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (ncols > 16) return false;
+#elif STRATA_GFX11_WMMA_EXACT_COMPILED
+    if (ncols > 8) return false;   // base gfx1100 fatbin limit when the WMMA pair declined
 #endif
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
@@ -6260,16 +6282,21 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             return;
         }
     }
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#if STRATA_GFX11_WMMA_EXACT_COMPILED
     if (n_out >= 256 && ncols <= 128 &&
-        ((strata::core::kqp_amd_wmma_dense() && ncols >= 4) ||
-         (strata::core::r9700_q4_dense_exact_wmma() && ncols >= strata::core::r9700_q4_dense_wmma_min_t() && ncols <= 64)) &&
+        ((strata::core::kqp_amd_wmma_dense() && ncols >= 4)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+         || (strata::core::r9700_q4_dense_exact_wmma() && ncols >= strata::core::r9700_q4_dense_wmma_min_t() && ncols <= 64)
+#endif
+        ) &&
         !(ggml_type == 8 && native_q8_0_is_inplace(weights))) {
         if (dense_i8_tc_mmvq_exact_r97(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
         }
     }
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (ggml_type == 14 && ncols > 16 && ncols <= 128 && (strata::core::r9700_q4_q6p_r97() || strata::core::kqp_amd_dec())) {
         if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);

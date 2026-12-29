@@ -1,6 +1,7 @@
 // tools/vision/own/vit_gpu.cu - see vit_gpu.h.  One source for CUDA and HIP (STRATA_VIT_HIP maps the few runtime / BLAS names).
 #include "vit_gpu.h"
 #include "vit_f16.h"
+#include "vit_warp.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -53,14 +54,12 @@
 #define VIT_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define cublasGemmEx hipblasGemmEx
 #define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
-#define VIT_SHFL_XOR(v, m) __shfl_xor((v), (m))
 #else
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #define VIT_COMPUTE_32F CUBLAS_COMPUTE_32F
 #define VIT_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
-#define VIT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
 #endif
 
 namespace strata_vit {
@@ -104,17 +103,19 @@ __device__ __forceinline__ void store_kind(void* out, size_t i, float v, int kin
 
 
 // block-wide sum of one float per thread (blockDim.x a multiple of the warp size, at most 1024)
+// The butterfly spans one logical warp (vit_warp.h: 32 lanes, half of a gfx906 wavefront), not the card's
+// wavefront: on a 64-lane wavefront each half sums its own lanes and the shared partials are one per logical
+// warp, as on CUDA.
 __device__ float block_sum(float v) {
-    __shared__ float red[32];
-    const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize;
-    for (int o = warpSize / 2; o > 0; o >>= 1) v += VIT_SHFL_XOR(v, o);
+    __shared__ float red[kMaxBlockThreads / kWarpLanes];   // one partial per logical warp of the block
+    const int lane = warp_lane(), wid = warp_index();
+    v = warp_sum(v);
     __syncthreads();
     if (lane == 0) red[wid] = v;
     __syncthreads();
-    const int nw = (blockDim.x + warpSize - 1) / warpSize;
+    const int nw = warps_in_block();
     v = lane < nw ? red[lane] : 0.0f;
-    for (int o = warpSize / 2; o > 0; o >>= 1) v += VIT_SHFL_XOR(v, o);
-    return v;
+    return warp_sum(v);
 }
 
 
@@ -182,8 +183,8 @@ constexpr int kSoftmaxThreads = 256, kSoftmaxPer = 64;
 template <int T, int PER>
 __global__ void __launch_bounds__(T) k_softmax_rows(uint16_t* __restrict__ S, int n, int ld) {
     uint16_t* s = S + (size_t) blockIdx.x * ld;
-    __shared__ float red[32];
-    const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize, nw = (blockDim.x + warpSize - 1) / warpSize;
+    __shared__ float red[kMaxBlockThreads / kWarpLanes];   // one partial per logical warp of the block
+    const int lane = warp_lane(), wid = warp_index(), nw = warps_in_block();
     float v[PER];
     float m = -FLT_MAX;
 #pragma unroll
@@ -192,11 +193,11 @@ __global__ void __launch_bounds__(T) k_softmax_rows(uint16_t* __restrict__ S, in
         v[k] = j < n ? __half2float(__ushort_as_half(s[j])) : -FLT_MAX;
         m = fmaxf(m, v[k]);
     }
-    for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, VIT_SHFL_XOR(m, o));
+    m = warp_max(m);
     if (lane == 0) red[wid] = m;
     __syncthreads();
     m = lane < nw ? red[lane] : -FLT_MAX;
-    for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, VIT_SHFL_XOR(m, o));
+    m = warp_max(m);
     __syncthreads();
     float sum = 0.0f;
 #pragma unroll
@@ -205,11 +206,11 @@ __global__ void __launch_bounds__(T) k_softmax_rows(uint16_t* __restrict__ S, in
         v[k] = j < n ? expf(v[k] - m) : 0.0f;
         sum += v[k];
     }
-    for (int o = warpSize / 2; o > 0; o >>= 1) sum += VIT_SHFL_XOR(sum, o);
+    sum = warp_sum(sum);
     if (lane == 0) red[wid] = sum;
     __syncthreads();
     sum = lane < nw ? red[lane] : 0.0f;
-    for (int o = warpSize / 2; o > 0; o >>= 1) sum += VIT_SHFL_XOR(sum, o);
+    sum = warp_sum(sum);
     const float inv = 1.0f / sum;
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
@@ -230,23 +231,23 @@ static void softmax_rows(uint16_t* S, int n, int ld, int rows) {
 // The same for a row too long to hold in registers (more than 16,384 patches: a picture of 4,096 image tokens or more): three passes over the row in memory.
 __global__ void __launch_bounds__(kSoftmaxThreads) k_softmax_rows_long(uint16_t* __restrict__ S, int n, int ld) {
     uint16_t* s = S + (size_t) blockIdx.x * ld;
-    __shared__ float red[32];
-    const int lane = threadIdx.x % warpSize, wid = threadIdx.x / warpSize, nw = (blockDim.x + warpSize - 1) / warpSize;
+    __shared__ float red[kMaxBlockThreads / kWarpLanes];   // one partial per logical warp of the block
+    const int lane = warp_lane(), wid = warp_index(), nw = warps_in_block();
     float m = -FLT_MAX;
     for (int j = threadIdx.x; j < n; j += blockDim.x) m = fmaxf(m, __half2float(__ushort_as_half(s[j])));
-    for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, VIT_SHFL_XOR(m, o));
+    m = warp_max(m);
     if (lane == 0) red[wid] = m;
     __syncthreads();
     m = lane < nw ? red[lane] : -FLT_MAX;
-    for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, VIT_SHFL_XOR(m, o));
+    m = warp_max(m);
     __syncthreads();
     float sum = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) sum += expf(__half2float(__ushort_as_half(s[j])) - m);
-    for (int o = warpSize / 2; o > 0; o >>= 1) sum += VIT_SHFL_XOR(sum, o);
+    sum = warp_sum(sum);
     if (lane == 0) red[wid] = sum;
     __syncthreads();
     sum = lane < nw ? red[lane] : 0.0f;
-    for (int o = warpSize / 2; o > 0; o >>= 1) sum += VIT_SHFL_XOR(sum, o);
+    sum = warp_sum(sum);
     const float inv = 1.0f / sum;
     for (int j = threadIdx.x; j < n; j += blockDim.x) s[j] = f_to_f16bits(expf(__half2float(__ushort_as_half(s[j])) - m) * inv);
 }
@@ -944,6 +945,9 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         // code4217.png at 0.998547 against the float32 reference on Strix.  STRATA_VIT_BF16_AS_F16=1 gives K_BH back.
         if (hipGetDeviceProperties(&p, device) == hipSuccess && vit_gpu_is_gfx1151(p.gcnArchName)) {
             m.hpa16 = m.hpa16_att = true;
+            // p.warpSize is the PHYSICAL wave here, and 32 is required by the kernel itself: k_attn_fa_gfx11 is built
+            // on wave32 WMMA fragments (__builtin_amdgcn_wmma_*_w32) with four waves in its 128-thread block, so it
+            // is not the logical 32-lane warp of vit_warp.h (which holds on a 64-lane wavefront too).
             fa_default = p.warpSize == 32 && g.head_dim <= 96 && g.head_dim % 8 == 0;
         }
         (void) hipGetLastError();

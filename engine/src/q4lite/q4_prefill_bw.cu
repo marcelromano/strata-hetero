@@ -522,7 +522,7 @@ k_bw_f32_to_i8_row(const float* __restrict__ x, int N, int K, int8_t* __restrict
     if (tid < 8) {
         float v = sm[tid];
 #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
         sm[0] = v;
     }
     __syncthreads();
@@ -606,7 +606,7 @@ k_bw_w_to_i8_row(const uint8_t* __restrict__ W, const int8_t* __restrict__ qp, c
     if (tid < 8) {
         float v = sm[tid];
 #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
         sm[0] = v;
     }
     __syncthreads();

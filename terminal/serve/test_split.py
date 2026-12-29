@@ -74,6 +74,38 @@ class Config(unittest.TestCase):
             self.assertIsNone(path)
             self.assertIn("experts.bin", note)
 
+    def test_role_exe_and_env(self):
+        cfg = {"cwd": "/w", "env": {"A": "1", "B": "2"},
+               "split_serve": {"prefill_gpu": 0, "decode_gpu": 1,
+                               "prefill_exe": "/opt/strata-gfx906",
+                               "decode_env": {"B": None, "C": "3"}, "prefill_env": {"A": "9"}}}
+        spec = split_spec(cfg)
+        self.assertEqual(sp.role_exe(cfg, spec, "prefill", "/opt/strata"), "/opt/strata-gfx906")
+        self.assertEqual(sp.role_exe(cfg, spec, "decode", "/opt/strata"), "/opt/strata")
+        self.assertEqual(sp.role_exe({"cwd": os.path.join(os.sep, "w")},
+                                     split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1,
+                                                                 "decode_exe": "bin/strata-d"}}),
+                                     "decode", "/opt/strata"), os.path.abspath(os.path.join(os.sep, "w", "bin", "strata-d")))
+        p, d = role_cfg(cfg, spec, "prefill"), role_cfg(cfg, spec, "decode")
+        self.assertEqual(p["exe"], "/opt/strata-gfx906")
+        self.assertNotIn("exe", d)
+        self.assertEqual(d["env"], {"A": "1", "B": "2", "C": "3"})       # C added; a null removal is applied by drop_env
+        self.assertEqual(p["env"], {"A": "9", "B": "2"})
+        env = {"A": "1", "B": "2"}
+        sp.drop_env(env, spec, "decode")
+        self.assertEqual(env, {"A": "1"})
+        # the config given is untouched, and a role without exe/env adds nothing
+        self.assertEqual(cfg["env"], {"A": "1", "B": "2"})
+        self.assertNotIn("env", role_cfg({"args": []}, split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}}),
+                                        "decode"))
+
+    def test_bad_exe_or_env_is_said(self):
+        for bad in ({"prefill_exe": ""}, {"prefill_exe": 3}, {"decode_env": ["A=1"]},
+                    {"decode_env": {"": "1"}}, {"decode_env": {"A=B": "1"}},
+                    {"decode_env": {"A": True}}, {"decode_env": {"A": [1]}}):
+            with self.assertRaises(SplitConfigError, msg=bad):
+                split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, **bad}})
+
     def test_common_prefix(self):
         self.assertEqual(common_prefix([1, 2, 3], [1, 2, 9, 4]), 2)
         self.assertEqual(common_prefix([], [1]), 0)

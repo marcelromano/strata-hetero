@@ -39,6 +39,17 @@ static const std::string* find(const std::vector<std::pair<std::string, std::str
 
 int main() {
     using namespace strata::core;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    // HIP/AMD builds report AMD device attributes as compute capability (gfx906 = 9.0, which an NVIDIA table
+    // would classify as sm_90 Hopper).  The NVIDIA per-architecture tables must stay empty on such builds.
+    unset("STRATA_SM90_PERF");
+    unset("STRATA_SM120_PERF");
+    unset("STRATA_EMULATE_CC");
+    CHECK(nv_default_env(9, 0, false).empty());
+    CHECK(nv_default_env(9, 0, false, 16ull << 30).empty());
+    CHECK(nv_default_env(12, 0, false, 12ull << 30).empty());
+    return fails ? 1 : 0;
+#endif
     unset("STRATA_SM121_PERF");
     unset("STRATA_SM100_PERF");
     unset("STRATA_SM90_PERF");
@@ -375,7 +386,7 @@ int main() {
         // and the one-argument check at the end of main needs that first call to see STRATA_DEFAULTS=026.
     }
     {   // which cards: fused_tile::kq_takes with the engine's switches (raw compute capability, SM count)
-        unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_PF_FUSED_SM40"); unset("STRATA_PF_FUSED_SM86"); 
+        unset("STRATA_PF_FUSED"); unset("STRATA_PF_FUSED_KQ"); unset("STRATA_PF_FUSED_SM40"); unset("STRATA_PF_FUSED_SM86");
         CHECK(nv_kq_fused_here(8, 6, 84) && nv_kq_fused_here(8, 6, 80) && nv_kq_fused_here(12, 0, 110) && nv_kq_fused_here(12, 0, 80));   // RTX A6000, RTX PRO 5000 class
         CHECK(nv_kq_fused_here(8, 0, 108) && nv_kq_fused_here(8, 9, 128));                                                                  // the sm_86 class
         CHECK(nv_kq_fused_here(8, 6, 48) && nv_kq_fused_here(12, 0, 48));                                                                   // 40-79 SMs: the staged launches

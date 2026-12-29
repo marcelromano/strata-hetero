@@ -827,6 +827,11 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
+    return conversation_kv_restore(image, st, g, upto, index, error, false);
+}
+
+bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                             int64_t upto, bool index, std::string& error, bool shared_prepared) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
@@ -835,7 +840,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const auto dst = pools(st);
     if (st.shared_kv) {
         conversation_park_join();
-        if (st.shared_kv_layer_idx == 0) {
+        if (st.shared_kv_layer_idx == 0 && !shared_prepared) {
             shared_kv_release_from(*st.shared_kv, 0, nullptr);
             if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
         }

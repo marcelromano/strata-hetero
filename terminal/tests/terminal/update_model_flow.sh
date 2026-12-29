@@ -34,8 +34,8 @@ trap cleanup EXIT
 mkdir -p "$W"/{term,home,logs}
 if [ ! -x "$(find "$W/term" -maxdepth 3 -path '*/bin/strata' 2>/dev/null | head -1)" ]; then tar -xzf "$TERMINAL_ARCHIVE" -C "$W/term"; fi
 S="$(find "$W/term" -maxdepth 3 -path '*/bin/strata' | head -1)"
-export HOME="$W/home" XDG_DATA_HOME="$W/home/.local/share" XDG_CONFIG_HOME="$W/home/.config" XDG_STATE_HOME="$W/home/.local/state" XDG_CACHE_HOME="$W/home/.cache"
-export STRATA_SETTINGS_FILE="$W/home/app-settings.json"
+export HOME="$W/user-data" XDG_DATA_HOME="$W/user-data/.local/share" XDG_CONFIG_HOME="$W/user-data/.config" XDG_STATE_HOME="$W/user-data/.local/state" XDG_CACHE_HOME="$W/user-data/.cache"
+export STRATA_SETTINGS_FILE="$W/user-data/app-settings.json"
 unset STRATA_NO_ACQUIRE STRATA_COMPONENTS_DIR STRATA_API_KEY STRATA_UPDATE_FEED STRATA_ENGINE_BACKEND STRATA_INSTALL_DIR STRATA_HOME STRATA_UPDATE_TRUSTED_KEYS
 COMP="$XDG_DATA_HOME/strata/components"
 PORT_MODEL=18480
@@ -64,7 +64,7 @@ engine_pid() { local p exe; for p in /proc/[0-9]*; do exe=$(readlink "$p/exe" 2>
 active_version() { "$S" components engine --output json --backend cuda | json "(d.get('engine') or {}).get('version')"; }
 answers() { python3 "$HERE/prompt_check.py" "$PORT_MODEL"; }
 launch_model() {   # strata launch with the same choices every time (the 'same settings' the update must bring back)
-  "$S" launch --family qwen --model iq3_s --model-path "$MODEL" --data-dir "${DATA:-$W/home/data}" --port "$PORT_MODEL" --no-api-key --context 8k --yes --no-tui --feed "$1" 2>&1 | tail -12
+  "$S" launch --family qwen --model iq3_s --model-path "$MODEL" --data-dir "${DATA:-$W/user-data/data}" --port "$PORT_MODEL" --no-api-key --context 8k --yes --no-tui --feed "$1" 2>&1 | tail -12
   return "${PIPESTATUS[0]}"
 }
 engine_gets() { grep -c "GET /$1" "$2" || true; }

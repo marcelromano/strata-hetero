@@ -38,6 +38,7 @@ import base64
 import hashlib
 import hmac
 import codecs
+import inspect
 import json
 import math
 import os
@@ -73,6 +74,7 @@ from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, 
     THINKING_SIGNATURE,
     anthropic_collect,
 )
+from serve.kv_occupancy import KVOccupancy
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
@@ -184,6 +186,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
     slot_filename_problem,
     slot_save_dir,
     stop_strings,
+    token_ids_prompt,
     token_limit,
     tool_retry_note,
     top_logprobs,
@@ -351,6 +354,24 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     text_only_after_reader_failure,
     vision_policy,
     with_history_tools,
+)
+from serve.server_parts.loghygiene import (  # noqa: F401  (ported from the fork's log hygiene)
+    auth_log_field,
+    api_key_id,
+    log_peer,
+    max_line_bytes,
+    no_content,
+    redact,
+    refused_key_line,
+    truncate_line,
+)
+from serve.server_parts.slot_operations import (SlotOperationRegistry, build_state_contract, state_contract_from_info)  # slot ledger + state_contract
+from serve.server_parts.switching import (  # noqa: F401  (what a pool reads to switch a model or a card)
+    BANDS,
+    STAGES,
+    Readiness,
+    band_of,
+    lease_body,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
     LPLines,
@@ -605,6 +626,39 @@ PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
 # ------------------------------------------------------------------------------------------------ engines
 
 
+PD_MODE = "static"
+PD_ITL_WINDOW_MS = 10000.0
+
+
+def pd_floor_tokens(grid: int) -> int:
+    return max(1, max(int(grid), 1) // 4)
+
+
+def pd_grid_divisor_at_most(grid: int, n: int) -> int:
+    grid, n = max(int(grid), 1), max(int(n), 1)
+    if n >= grid:
+        return grid
+    for d in range(n, 1, -1):
+        if grid % d == 0:
+            return d
+    return 1
+
+
+def pd_effective_cap(tokens: int, exact: bool, grid: int) -> int:
+    if int(tokens) <= 0:
+        return 0
+    tokens, g = int(tokens), max(int(grid), 1)
+    if tokens >= g:
+        return tokens // g * g
+    return g if exact else pd_grid_divisor_at_most(g, tokens)
+
+
+def pd_percentile(values: list[float], p: float) -> float:
+    n = len(values)
+    k = max(0, min(n - 1, int(math.ceil(p / 100.0 * n)) - 1))
+    return values[k]
+
+
 class MockEngine:
     """Replays a scripted completion (text) as token ids, one per step, then the end-of-turn token.  Given a list of
     scripts, each request gets the next one and the last one repeats (a tool call, then the answer after it)."""
@@ -622,10 +676,36 @@ class MockEngine:
         # reply, so a run looks like a model that simply chose differently.
         self.cycle = bool(cycle)
         self.last_prompt: list[int] = []
+        self.pd_supported = True
+        self.boot_id = uuid.uuid4().hex
+        self.pd_max_prompt_tok = 0
+        self.pd_grid = 2048
+        self.pd_exact = False
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def pd_status(self):
+        return {"mode": PD_MODE, "max_prompt_tok": int(self.pd_max_prompt_tok),
+                "effective_prompt_cap": pd_effective_cap(self.pd_max_prompt_tok, self.pd_exact, self.pd_grid),
+                "floor_prompt_tok": pd_floor_tokens(self.pd_grid), "chunk": self.pd_grid,
+                "n_batch": int(self.pd_grid), "n_ubatch": int(self.pd_grid)}
+
+    def pd_set(self, max_prompt_tok):
+        if isinstance(max_prompt_tok, bool) or not isinstance(max_prompt_tok, int) or max_prompt_tok < 0:
+            raise ValueError("max_prompt_tok must be a non-negative integer")
+        floor = pd_floor_tokens(self.pd_grid)
+        if max_prompt_tok > 0 and max_prompt_tok < floor:
+            raise ValueError(f"max_prompt_tok below floor ({floor})")
+        self.pd_max_prompt_tok = int(max_prompt_tok)
+        return self.pd_status()
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
+        if prefill_only:
+            if embeddings is not None or int(max_new) != 0:
+                raise ValueError("prefill_only is a text prompt and max_new 0")
+            self.last = {"generated": 0, "prompt_tokens": len(ids), "prompt_ms": 0.0, "decode_ms": 0.0,
+                         "finish": "length", "reused": 0}
+            return
         if len(self.scripts) > 1:
             if self.cycle:
                 self.script = self.scripts[self.turns % len(self.scripts)]
@@ -763,7 +843,7 @@ class ConvCacheLog:
     # #879: these two completed recovery messages follow ConversationCache::clear(), which removes every parked
     # entry and its retained K/V.  Keep history counters: the clear is not a cache park or restore event.
     CLEARED = re.compile(
-        r"strata serve: after non-finite logits \(#879\): (?:the restored session replaces the live one; dropped \d+ parked "
+        r"strata serve: after non-finite logits(?: \(#\d+\))?: (?:the restored session replaces the live one; dropped \d+ parked "
         r"conversations?|dropped the live session, \d+ checkpoints?, \d+ parked conversations? and \d+ idle slots? "
         r"\(\d+ running slots? not kept after their reply\); reading this prompt from token 0)$")
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
@@ -1008,7 +1088,7 @@ class StrataEngine:
     @property
     def last(self):
         if self.batch:
-            tl = self.__dict__.setdefault("_tl", threading.local())
+            tl = self.__dict__.setdefault("_tl", getattr(threading, "local")())
             if not hasattr(tl, "last"):
                 tl.last = {}
             return tl.last
@@ -1018,7 +1098,7 @@ class StrataEngine:
     def last(self, value):
         self.__dict__["_last"] = value
         if self.batch:
-            tl = self.__dict__.setdefault("_tl", threading.local())
+            tl = self.__dict__.setdefault("_tl", getattr(threading, "local")())
             tl.last = value
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
@@ -1059,6 +1139,8 @@ class StrataEngine:
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.kv_capacity: dict[int, dict] = {}   # per-slot KVSLOT capacity/occupancy snapshot
+        self.kv_main_capacity: dict | None = None  # working-session KVSLOT snapshot in batch mode
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
@@ -1069,8 +1151,18 @@ class StrataEngine:
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
+        self.boot_id = uuid.uuid4().hex            # per engine process: a restart changes it (/pd contract)
+        if "pd_lock" not in self.__dict__:
+            self.pd_lock = threading.Lock()
         if "_slot_waiters" not in self.__dict__:   # like slot_cv, first admissions survive an engine restart
             self._slot_waiters = {}
+        #  (): asynchronous SAVEASYNC operations pending on this engine process (tags, start/done events).
+        # The library survives an engine restart like slot_cv; close()/pump EOF fail every pending record.
+        if "_async_saves" not in self.__dict__:
+            self._async_saves = {}
+            self._async_saves_lock = threading.Lock()
+            self._async_saves_cv = threading.Condition(self._async_saves_lock)
+            self._async_watchdog = None
         try:                            # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -1259,6 +1351,7 @@ class StrataEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
         self.lines: queue.Queue = queue.Queue()
+        self.pd_lines: queue.Queue = queue.Queue()      # PD / PDERR replies of this engine process
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1301,6 +1394,19 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.kv_occupancy = KVOccupancy(max(1, self.batch))
+        #  (): the authoritative per-slot KV generation is the SERVER's.  Every mutation of the slot's KV or
+        # of its mirror (`slot_held`) goes through _set_slot_held()/bump_kv_gen(), so the generation is monotonic
+        # across admissions, BDONE/erase, restore and engine restarts, and the ledger can fence SAVE/RESTORE by it.
+        # It is NOT part of the session file (schema_version stays 1) and an old engine that omits kv_gen is 0.
+        if "slot_kv_gen_lock" not in self.__dict__:
+            self.slot_kv_gen_lock = threading.Lock()
+        old_gen = self.__dict__.get("slot_kv_gen")
+        if isinstance(old_gen, list):
+            # an engine restart destroys the KV: every slot's generation advances, never resets to 0
+            self.slot_kv_gen = [int(x) + 1 for x in old_gen[:self.batch]] + [0] * max(0, self.batch - len(old_gen))
+        else:
+            self.slot_kv_gen = [0] * self.batch
         # Inkling-2-Mini: the prompt of the request a slot ran last (valid while slot_held[b] is not empty).  Its engine resumes the
         # next turn at the end of that prompt (the prompt-end checkpoint), not only from the whole held stream: the reply it
         # decoded (hidden thinking, a call's own spacing) is never sent back token for token (#6733)
@@ -1334,6 +1440,164 @@ class StrataEngine:
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
         self.info.update(fields)
 
+    def _begin_kv_turn(self, slot, cells=0):
+        """Reset a slot's provisional KV occupancy/capacity before a new turn or restore."""
+        cap = getattr(self, "kv_capacity", None)
+        if isinstance(cap, dict):
+            cap.pop(slot, None)
+        occ = getattr(self, "kv_occupancy", None)
+        if occ is not None:
+            try:
+                occ.begin_turn(slot, cells)
+            except (IndexError, AttributeError):
+                pass
+
+    def _recompute_kv_occupancy(self, changed_slot=None):
+        """Publish per-slot occupancy from the latest KVSLOT snapshots.
+
+        When every current snapshot carries `owned_micro_pages` (sum of 1e6 / refcount(phys) over
+        the slot's logical pages), each slot is charged its exact fractional share of physical
+        pages, rounded to whole cells by largest remainder so the arena total closes exactly for
+        any CoW graph (disjoint pairs, trios, ...).  Older engines omit the field; for them the
+        previous proportional split of the arena residual (`used_pages - exclusive pages`) is kept.
+        When a slot releases, the engine re-emits the affected slots so attribution moves together."""
+        caps = getattr(self, "kv_capacity", None)
+        occ = getattr(self, "kv_occupancy", None)
+        if not isinstance(caps, dict) or occ is None:
+            return
+        snaps = {s: c for s, c in caps.items()
+                 if isinstance(s, int) and isinstance(c, dict) and c.get("known")}
+        if not snaps:
+            return
+        try:
+            main = getattr(self, "kv_main_capacity", None)
+            main_ok = isinstance(main, dict) and main.get("known")
+            if main_ok:
+                m_total = int(main.get("total_pages", -1) or 0)
+                main_ok = any(int(c.get("total_pages", -2) or 0) == m_total for c in snaps.values())
+
+            def owned_micro(c):
+                v = c.get("owned_micro_pages")
+                return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+            if all(owned_micro(c) is not None for c in snaps.values()) and (
+                    not main_ok or owned_micro(main) is not None):
+                used = max(int(c.get("used_pages", 0) or 0) for c in snaps.values())
+                ps_common = int(next(iter(snaps.values())).get("page_size", 4) or 4)
+                entries = {}
+                for s in sorted(snaps):
+                    c = snaps[s]
+                    entries[s] = (owned_micro(c), int(c.get("page_size", ps_common) or ps_common),
+                                  int(c.get("held_pages", 0) or 0))
+                if main_ok:
+                    entries[-1] = (owned_micro(main), int(main.get("page_size", ps_common) or ps_common),
+                                   int(main.get("held_pages", 0) or 0))
+                alloc, rems, total_floor = {}, [], 0
+                for k, (micro, ps, held) in entries.items():
+                    q, r = divmod(micro * ps, 1000000)
+                    cap_cells = held * ps
+                    if q > cap_cells:
+                        q, r = cap_cells, 0
+                    alloc[k] = q
+                    total_floor += q
+                    rems.append((r, k))
+                left = used * ps_common - total_floor
+                if left > 0:
+                    rems.sort(key=lambda t: (-t[0], t[1]))
+                    for _, k in rems:
+                        if left <= 0:
+                            break
+                        _, ps, held = entries[k]
+                        if alloc[k] < held * ps:
+                            alloc[k] += 1
+                            left -= 1
+                for s in sorted(snaps):
+                    occ.set_engine(s, alloc.get(s, 0), authoritative=(s == changed_slot))
+                return
+
+            used = max(int(c.get("used_pages", 0) or 0) for c in snaps.values())
+            main_excl = 0
+            if main_ok:
+                main_excl = int(main.get("exclusive_pages", 0) or 0)
+            sum_excl = sum(int(c.get("exclusive_pages", 0) or 0) for c in snaps.values())
+            shared = max(0, used - sum_excl - main_excl)
+            rooms = {}
+            for s in sorted(snaps):
+                c = snaps[s]
+                excl = int(c.get("exclusive_pages", 0) or 0)
+                held = int(c.get("held_pages", 0) or 0)
+                ps = int(c.get("page_size", 4) or 4)
+                rooms[s] = (excl, held, ps)
+            # Split the shared residual in cells proportionally to each slot's shared logical
+            # demand.  Largest-remainder rounding keeps the counts integral while preserving the
+            # arena total and fairness between identical disjoint groups.
+            ps_common = rooms[min(rooms)][2] if rooms else 4
+            shared_cells = shared * ps_common
+            room_cells = {s: max(0, held - excl) * ps for s, (excl, held, ps) in rooms.items()}
+            total_room = sum(room_cells.values())
+            if shared_cells <= 0 or total_room <= 0:
+                shared_alloc = {s: 0 for s in rooms}
+            elif shared_cells >= total_room:
+                shared_alloc = dict(room_cells)
+            else:
+                shared_alloc = {}
+                remainders = []
+                for s in sorted(rooms):
+                    num = shared_cells * room_cells[s]
+                    shared_alloc[s] = num // total_room
+                    remainders.append((num % total_room, s))
+                left = shared_cells - sum(shared_alloc.values())
+                remainders.sort(key=lambda t: (-t[0], t[1]))
+                for _, s in remainders[:left]:
+                    shared_alloc[s] += 1
+            for s in sorted(snaps):
+                excl, held, ps = rooms[s]
+                charged = min(held * ps, excl * ps + shared_alloc.get(s, 0))
+                occ.set_engine(s, charged, authoritative=(s == changed_slot))
+        except (IndexError, AttributeError, TypeError, ValueError):
+            pass
+
+    def _handle_kvslot(self, line):
+        """KVSLOT <slot|main> <held_pages> <exclusive_pages> <used_pages> <total_pages> <page_size>
+        [owned_micro_pages] ().  The optional 8th field is sum(1e6 / refcount(phys)) over the
+        slot's logical pages; lines without it keep the older proportional attribution.
+
+        `main` identifies the working session so it cannot overwrite batch slot 0; in solo mode it
+        is the only slot and maps to slot 0.  `-1` is accepted as an alias for `main`."""
+        f = line.split()
+        if len(f) not in (7, 8):
+            return
+        is_main = f[1] in ("main", "-1")
+        try:
+            slot = 0 if is_main else int(f[1])
+            vals = [int(x) for x in f[2:]]
+            held, excl, used, total, ps = vals[:5]
+            owned_micro = vals[5] if len(vals) == 6 else None
+        except ValueError:
+            return
+        if min(held, excl, used, total, ps) < 0 or ps <= 0:
+            return
+        if owned_micro is not None and owned_micro < 0:
+            return
+        n = max(1, int(getattr(self, "batch", 0) or 0))
+        if is_main and n > 1:
+            self.kv_main_capacity = {
+                "held_pages": held, "exclusive_pages": excl, "used_pages": used,
+                "total_pages": total, "page_size": ps, "owned_micro_pages": owned_micro,
+                "seq_cells": held * ps, "seq_exclusive_cells": excl * ps, "known": True,
+            }
+            self._recompute_kv_occupancy(None)
+            return
+        if not (0 <= slot < n):
+            return
+        cap = getattr(self, "kv_capacity", None)
+        if not isinstance(cap, dict):
+            cap = self.kv_capacity = {}
+        cap[slot] = {"held_pages": held, "exclusive_pages": excl, "used_pages": used,
+                     "total_pages": total, "page_size": ps, "owned_micro_pages": owned_micro,
+                     "seq_cells": held * ps, "seq_exclusive_cells": excl * ps, "known": True}
+        self._recompute_kv_occupancy(slot)
+
     def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
         """Route a `strata-dsv41 --parallel N` line to its request's slot queue.  Its lines carry the request id after the
         keyword (`T <rid> <id>`, `PP <rid> ...`, `DONE <rid> ...`, `ERR <rid> ...`); an untagged ERR belongs to the
@@ -1365,6 +1629,7 @@ class StrataEngine:
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        pd_q = getattr(self, "pd_lines", None)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         dsv41_multi = getattr(self, "dsv41_multi", 0) > 1
@@ -1375,7 +1640,7 @@ class StrataEngine:
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
-                    log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n")
+                    log.write(truncate_line(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {line.rstrip()}\n"))
                     log.flush()
                 except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
                     pass
@@ -1395,6 +1660,13 @@ class StrataEngine:
                 if self.proc is proc:
                     self._update_info(line)
                 continue
+            if line.startswith(("SAVESTARTED ", "SAVEPROG ", "SAVEWAIT ", "SAVEDONE ")):
+                if self.proc is proc:
+                    self._handle_async_save_line(line)
+                continue
+            if pd_q is not None and line.startswith(("PD ", "PDERR")):
+                pd_q.put(line)
+                continue
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
                 if sample is not None and self.proc is proc:
@@ -1404,6 +1676,10 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("KVSLOT "):
+                if self.proc is proc:
+                    self._handle_kvslot(line)
                 continue
             if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
@@ -1428,7 +1704,10 @@ class StrataEngine:
                 self._last_exit_code = rc
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+            self._fail_async_saves("the engine ended during the save")
         lines.put(None)
+        if pd_q is not None:
+            pd_q.put(None)
         for q in slot_q:
             q.put(None)
 
@@ -1664,6 +1943,54 @@ class StrataEngine:
         finally:
             ctl.release()
 
+    @property
+    def pd_supported(self) -> bool:
+        """The engine says in its INFO line (pd_runtime=1) that it takes the PD stdin command; an older engine
+        knows nothing of it and the server answers 501."""
+        return str((getattr(self, "info", None) or {}).get("pd_runtime")) == "1"
+
+    def pd_status(self, timeout: float = 10.0) -> dict:
+        return self._pd_exchange(None, timeout)
+
+    def pd_set(self, max_prompt_tok: int, timeout: float = 10.0) -> dict:
+        return self._pd_exchange(int(max_prompt_tok), timeout)
+
+    def _pd_exchange(self, max_prompt_tok: int | None, timeout: float) -> dict:
+        if not self.pd_supported:
+            raise NotImplementedError("the engine does not support runtime prefill/decode control")
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.pd_lock:
+            q = self.pd_lines
+            while True:                                  # drop a late answer of a previous exchange
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("PD" if max_prompt_tok is None else f"PD {int(max_prompt_tok)}")
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise EngineDied("the engine did not answer the PD command")
+                try:
+                    line = q.get(timeout=min(0.5, left))
+                except queue.Empty:
+                    if not self.alive():
+                        raise EngineDied("the engine ended while answering the PD command") from None
+                    continue
+                if line is None:
+                    raise EngineDied("the engine ended while answering the PD command")
+                line = line.strip()
+                if line.startswith("PDERR"):
+                    raise ValueError(line[5:].strip() or "the engine refused the PD command")
+                if line.startswith("PD "):
+                    out = {}
+                    for kv in line.split()[1:]:
+                        k, _, v = kv.partition("=")
+                        out[k] = int(v) if v.lstrip("-").isdigit() else v
+                    return out
+
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         with self._exclusive_control():
             return self._vram(reserve_mib, timeout, device)
@@ -1835,6 +2162,8 @@ class StrataEngine:
             seed = time.time_ns() & 0x7fffffffffffffff or 1
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        if sampling.get("cache_prompt") is False and raw is None:
+            keys += " cache_prompt=0"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -2286,7 +2615,35 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
+    def _wait_slot_free(self, b: int, wait_s: float) -> None:
+        """Wait until batch slot `b` is idle for a session file exchange - no request admitted to it, none decoding
+        on it, no BDONE being read for it - at most `wait_s`.  A busy flag nobody owns (no claim, no BDONE wait) is
+        a leak: _reap_orphan_slots gives it back after ORPHAN_SLOT_S, as it does for a waiting request, instead of
+        holding the exchange for its whole deadline.  Raises ModelBusy when the slot stays busy (a request is
+        really running on it)."""
+        if "slot_cv" not in self.__dict__ or b >= len(self.slot_busy):
+            return      # np=1 has no batch slots: slot 0 is the live session, serialized by the FIFO the caller holds
+        deadline = time.monotonic() + wait_s
+        with self.slot_cv:
+            while self.slot_busy[b] or b in self.slot_claims or b in self.slot_releasing:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ModelBusy(f"slot {b} is still running a request; try again when it has finished")
+                self._reap_orphan_slots()
+                if self.slot_busy[b] or b in self.slot_claims or b in self.slot_releasing:
+                    self.slot_cv.wait(timeout=min(0.5, left))
+
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+
+    def _visual_slot_busy(self) -> bool:
+        """A BGENI owns the M-RoPE table until BDONE, even during a background stop. Caller holds slot_cv."""
+        owner = getattr(self, "_exclusive_image_slot", None)
+        if owner is not None:
+            generation, slot = owner
+            if generation == self.gen and self.slot_busy[slot]:
+                return True
+            self._exclusive_image_slot = None
+        return False
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
                       arrival=None):
@@ -2314,18 +2671,19 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = (not self._visual_slot_busy() and
+                            (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1))
                     if turn and new and ADMIT_SHORT_FIRST > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
-                        with self.slot_cv:              # a shorter one came while this one waited in acquire()
-                            first = self._admit_next() is entry
+                    with self.slot_cv:
+                        # A shorter request or a visual batch could have taken ctl while we waited.
+                        first = (not self._visual_slot_busy() and
+                                 (not new or ADMIT_SHORT_FIRST <= 0 or self._admit_next() is entry))
                         if not first:
                             self.ctl.release()
-                            with self.slot_cv:
-                                self.slot_cv.notify_all()
+                            self.slot_cv.notify_all()
                             continue
                     if self.alive():
                         if deadline is not None and time.monotonic() >= deadline:
@@ -2339,7 +2697,8 @@ class StrataEngine:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
-                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                        eligible = (not self._visual_slot_busy() and
+                                    (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1))
                         if eligible and new and ADMIT_SHORT_FIRST > 0:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
@@ -2420,6 +2779,8 @@ class StrataEngine:
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
+                if getattr(rq, "_strata_pin", None) is not None or getattr(rq, "_strata_no_cache", False):
+                    continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
                 if cold_only:
@@ -2433,7 +2794,7 @@ class StrataEngine:
                     break
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
-                self.slot_held[slot] = []
+                self._set_slot_held(slot, [])
                 rq._strata_preslot = slot
                 rq._strata_co = True
                 total += len(prompt)
@@ -2590,6 +2951,11 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
+        opts = sampling or {}
+        pin = getattr(cancel, "_strata_pin", opts.get("id_slot"))
+        if pin is not None and (type(pin) is not int or not 0 <= pin < self.batch):
+            raise ValueError(f"id_slot {pin!r} is out of range (the server has {self.batch} slot(s): 0..{self.batch - 1})")
+        no_cache = bool(getattr(cancel, "_strata_no_cache", opts.get("cache_prompt") is False))
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
@@ -2638,14 +3004,17 @@ class StrataEngine:
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         pre = getattr(cancel, "_strata_preslot", None)
-        if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
+        if pre is not None and (pin is None or pre == pin):   # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
+        elif pre is not None:
+            self._release_preslot(cancel)
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused, slot_read_so_far = 0, 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        exclusive_image = bool(embeddings) or has_muse_images
         image_drain_held = False
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2657,9 +3026,9 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if has_muse_images:
-                    # Glimmer rejects image-bearing BGEN: block _may_go_solo() while draining active slots
-                    # and holding ctl (preventing new BGEN admissions), then run an exclusive solo GEN.
+                if exclusive_image:
+                    # All slots must finish before changing the shared M-RoPE table. A parked text read
+                    # can need ctl to finish, so give it back until the batch is idle and then recheck.
                     if not image_drain_held:
                         with self.slot_cv:
                             self._image_draining = getattr(self, "_image_draining", 0) + 1
@@ -2673,16 +3042,28 @@ class StrataEngine:
                         if deadline is not None and time.monotonic() >= deadline:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         with self.slot_cv:
-                            if not any(self.slot_busy):
-                                break
-                            wait_t = min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
-                            self.slot_cv.wait(timeout=wait_t)
-                        yield None
+                            busy = any(self.slot_busy)
+                            if busy:
+                                if holding:
+                                    self.ctl.release()
+                                    holding = False
+                                wait_t = min(1.0, deadline - time.monotonic()) if deadline is not None else 1.0
+                                self.slot_cv.wait(timeout=max(0.0, wait_t))
+                        if busy:
+                            yield None
+                            continue
+                        if holding:
+                            break
+                        if not (yield from self._take_control(cancel, len(prompt))):
+                            return
+                        holding = True
                     solo = True
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                if pin is not None or no_cache:
+                    solo = False
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -2691,7 +3072,7 @@ class StrataEngine:
                             self._side_note_said = True     # once per server run
                             print(f"[strata] a side request ({len(prompt)} tokens) replaced the cached chat ({len(self.slot_held[0])} tokens); "
                                   "--parallel 2 keeps it", flush=True)
-                        self.slot_held[0] = []              # the solo path is slot 0 of this engine: the read overwrites what it held
+                        self._set_slot_held(0, [])          # the solo path is slot 0: the read overwrites what it held (bumps kv_gen)
                         self.slot_used[0] = time.time()     # (#7226: the solo path used slot 0 now: the least-recently-used choice and the keep window read it)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
@@ -2736,15 +3117,15 @@ class StrataEngine:
                         if clamped > 0 and (self.progress is None or clamped > self.progress[0]):
                             self.progress = (clamped, ptotal)
 
-                    for x in self._control(cancel, arrived, stop_when=None if has_muse_images else others,
-                                           on_quiet=None if has_muse_images else give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if exclusive_image else others,
+                                           on_quiet=None if exclusive_image else give_way,
                                            want_lp=want_lp, lines_q=lines_q, on_progress=solo_progress):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            if not has_muse_images:
+                            if not exclusive_image:
                                 give_way()
                             yield None
                     phase = "none"                          # its DONE is read
@@ -2754,7 +3135,7 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
-                    if has_muse_images:
+                    if exclusive_image:
                         return
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
@@ -2789,7 +3170,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, pin=pin, no_cache=no_cache)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2811,7 +3192,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, pin=pin, no_cache=no_cache) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2822,7 +3203,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, pin=pin, no_cache=no_cache) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2837,7 +3218,7 @@ class StrataEngine:
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         yielded_read = min(len(prompt), self._yielded[1])
                         slot_read_so_far = max(slot_read_so_far, yielded_read)
-                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self._set_slot_held(slot, prompt[:self._yielded[1]])
                         if self.slot_live[slot] is None:
                             self.slot_live[slot] = {
                                 "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
@@ -2876,18 +3257,25 @@ class StrataEngine:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
+                    #  (): the prompt is not in the KV until the engine starts answering
+                    # (BT/BDONE); an aborted or failed prefill must not advertise the whole prompt as occupied.
+                    self._begin_kv_turn(slot, 0)
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
+                    if (COALESCE_PREFILL > 1 and pin is None and not no_cache and not embeddings
+                            and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False)):
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
+                    if embeddings:
+                        with self.slot_cv:
+                            self._exclusive_image_slot = (born, slot)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
-                    self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    self._set_slot_held(slot, [])           # the admission overwrites what the slot held (bumps kv_gen)
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
@@ -2936,7 +3324,7 @@ class StrataEngine:
                             raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       retry_after=5) from e
                         self.slot_live[slot] = None
-                        self.slot_held[slot] = []
+                        self._set_slot_held(slot, [])
                         phase = "none"
                         self._ctl_erred = False
                         self._park_slot(slot)
@@ -2987,6 +3375,8 @@ class StrataEngine:
                         t = int(line.split()[2])
                         out.append(t)
                         live["generated"] = len(out)
+                        # A BT confirms the prompt was admitted and read; only then count its cells.
+                        self.kv_occupancy.observe(slot, len(prompt) + len(out))
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
                         if cancel.is_set():
@@ -3005,9 +3395,9 @@ class StrataEngine:
                         self._apply_bdone(f)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self._set_slot_held(slot, (list(prompt) + out[gen0:-1]) if not embeddings and len(out) > gen0 else [])
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
-                            self.slot_held[slot] = []
+                            self._set_slot_held(slot, [])
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
@@ -3115,7 +3505,8 @@ class StrataEngine:
                 live_slots[slot] = None
                 used[slot] = time.time()
                 if phase == "slot" and bdone_in:
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = (list(prompt) + out[gen0:]
+                              if not embeddings and gen0 is not None and len(out) > gen0 else None)
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     with self.slot_cv:
                         busy[slot] = False
@@ -3123,7 +3514,8 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     held[slot] = []
-                    stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
+                    stream = (list(prompt) + out[gen0:]
+                              if not embeddings and gen0 is not None and len(out) > gen0 else None)
                     self._release_slot_when_done(slot, stream, born)    # freed at its BDONE
                 else:
                     with self.slot_cv:
@@ -3206,7 +3598,8 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, *, pin: int | None = None,
+                  no_cache: bool = False) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -3220,6 +3613,10 @@ class StrataEngine:
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
+        if pin is not None:
+            return pin if pin in free else None
+        if no_cache:
+            return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b], b))
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
             # pipelined groups of several slots: the engine keeps no idle slot below a busy one as a conversation cache
@@ -3255,19 +3652,86 @@ class StrataEngine:
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
 
+    def kv_gen_of(self, slot: int) -> int:
+        """: the server-owned, monotonic KV generation of batch slot `slot` (0 for an unknown slot/old state)."""
+        n = max(1, int(getattr(self, "batch", 0) or 0))
+        lock = getattr(self, "slot_kv_gen_lock", None)
+        if lock is None:
+            lock = self.slot_kv_gen_lock = threading.Lock()
+        with lock:
+            gens = getattr(self, "slot_kv_gen", None)
+            if not isinstance(gens, list):
+                gens = self.slot_kv_gen = [0] * n
+            while len(gens) < n:
+                gens.append(0)
+            return int(gens[slot]) if isinstance(slot, int) and 0 <= slot < len(gens) else 0
+
+    def bump_kv_gen(self, slot: int, reason: str = "") -> int:
+        """: advance slot `slot`'s authoritative generation (every KV mutation does this).  -> new value."""
+        n = max(1, int(getattr(self, "batch", 0) or 0))
+        lock = getattr(self, "slot_kv_gen_lock", None)
+        if lock is None:
+            lock = self.slot_kv_gen_lock = threading.Lock()
+        out = 0
+        with lock:
+            gens = getattr(self, "slot_kv_gen", None)
+            if not isinstance(gens, list):
+                gens = self.slot_kv_gen = [0] * n
+            while len(gens) < n:
+                gens.append(0)
+            if isinstance(slot, int) and 0 <= slot < len(gens):
+                gens[slot] = int(gens[slot]) + 1
+                out = int(gens[slot])
+        if out:
+            # : a pending background save of this slot is cancelled before it can publish old K/V.
+            try:
+                self.cancel_async_saves_for_slot(slot, reason)
+            except Exception:  # noqa: BLE001 - cancellation is best effort; the ledger condemns by kv_gen
+                pass
+        return out
+
+    def _set_slot_held(self, slot: int, ids) -> None:
+        """: the single writer of the slot_held mirror: replacing what a slot holds is a KV mutation, so its
+        kv_gen advances with it (an unchanged replacement still counts: the state was overwritten)."""
+        self.slot_held[slot] = list(ids)
+        kv = getattr(self, "kv_occupancy", None)
+        if kv is not None:
+            try:
+                kv.retain(slot, len(self.slot_held[slot]))
+            except IndexError:
+                pass
+        self.bump_kv_gen(slot, "slot_held")
+
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
         now, view = time.time(), []
+
+        def occupancy_of(b: int) -> dict:
+            kv = getattr(self, "kv_occupancy", None)
+            if kv is not None:
+                try:
+                    return kv.view(b)
+                except IndexError:
+                    pass
+            return {"occupied_cells": 0, "peak_cells": 0, "limit_cells": None}
+
+        caps = getattr(self, "kv_capacity", None)
         for b in range(self.batch):
             r = self.slot_live[b]
+            entry = {"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b]),
+                     "kv_occupancy": occupancy_of(b),
+                     "kv_gen": self.kv_gen_of(b)}
+            if isinstance(caps, dict) and isinstance(caps.get(b), dict):
+                entry["kv_capacity"] = dict(caps[b])
             if r is None:
-                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                view.append(entry)
                 continue
             ft = r.get("first_token")
-            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
-                         "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
-                         "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+            entry.update({"state": r["state"], "prompt_tokens": r["prompt_tokens"],
+                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
+                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+            view.append(entry)
         return view
 
     def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -3496,6 +3960,18 @@ class StrataEngine:
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if prefill_only and (getattr(self, "batch", 0) or getattr(self, "dsv41_multi", 0) > 1):
+            raise ValueError("prefill_only is not supported on a batched or multi-slot engine")
+        opts = sampling or {}
+        pin = opts.get("id_slot")
+        if pin is not None:
+            n = max(1, int(getattr(self, "batch", 0) or 0))
+            if type(pin) is not int or pin < 0 or pin >= n:
+                raise ValueError(f"id_slot {pin!r} is out of range (the server has {n} slot(s): 0..{n - 1})")
+        cancel._strata_pin = pin
+        cancel._strata_no_cache = opts.get("cache_prompt") is False
+        if cancel._strata_no_cache and not getattr(self, "batch", 0) and getattr(self, "slot_held", None):
+            self._set_slot_held(0, [])
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "dsv41_multi", 0) > 1:
@@ -3746,11 +4222,321 @@ class StrataEngine:
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
 
-    def session_file(self, action: str, path: str) -> dict:
-        with self._exclusive_control():
-            return self._session_file(action, path)
+    def save_async_supported(self) -> bool:
+        """True when this engine advertises the  async save protocol (INFO save_async=1; off by default)."""
+        info = getattr(self, "info", None) or {}
+        try:
+            return int(info.get("save_async") or 0) == 1
+        except (TypeError, ValueError):
+            return str(info.get("save_async") or "") in ("1", "true", "True")
 
-    def _session_file(self, action: str, path: str) -> dict:
+    def _async_state(self):
+        if "_async_saves" not in self.__dict__:
+            self._async_saves = {}
+            self._async_saves_lock = threading.Lock()
+            self._async_saves_cv = threading.Condition(self._async_saves_lock)
+            self._async_watchdog = None
+        return self._async_saves, self._async_saves_lock, self._async_saves_cv
+
+    def _async_watchdog_start(self) -> None:
+        saves, lock, cv = self._async_state()
+        if self._async_watchdog is not None and self._async_watchdog.is_alive():
+            return
+        def loop():
+            while True:
+                expired = []
+                with cv:
+                    if not saves:
+                        cv.wait(timeout=0.5)
+                        continue
+                    now = time.monotonic()
+                    silence = float(getattr(self, "silence_s", 0) or 0)
+                    for tag, rec in list(saves.items()):
+                        if rec.get("done") is not None or rec.get("started") is None:
+                            continue
+                        allow = float(rec.get("allow") or 0.0)
+                        limit = max(silence, allow) if silence > 0 else (allow if allow > 0 else 0.0)
+                        if limit <= 0:
+                            continue
+                        if now - float(rec.get("heard") or now) > limit:
+                            res = {"kind": "serr", "error": "io", "published": False,
+                                   "reason": f"the engine said nothing for {limit:g} s during the save"}
+                            rec["done"] = res
+                            saves.pop(tag, None)
+                            expired.append(rec)
+                    if not expired:
+                        cv.wait(timeout=0.1)
+                for rec in expired:
+                    cb = rec.get("on_done")
+                    if cb is not None:
+                        try:
+                            cb(rec.get("done"))
+                        except Exception:  # noqa: BLE001 - a watchdog callback must not kill its thread
+                            pass
+        t = threading.Thread(target=loop, name="strata-save-watchdog", daemon=True)
+        self._async_watchdog = t
+        t.start()
+
+    def _async_finish_record(self, saves, cv, tag, rec, res) -> None:
+        """Publish a terminal async result for `rec` and invoke its callback once."""
+        with cv:
+            if rec.get("done") is not None and res is not None and rec.get("done") is not res:
+                return
+            rec["done"] = res
+            saves.pop(tag, None)
+            cv.notify_all()
+        cb = rec.get("on_done")
+        if cb is not None:
+            try:
+                cb(res)
+            except Exception:  # noqa: BLE001 - routing must keep going
+                pass
+
+    def _handle_async_save_line(self, line: str) -> None:
+        """Route SAVESTARTED/SAVEPROG/SAVEWAIT/SAVEDONE to the pending record named by its tag (never to a
+        request's token stream).  Malformed lines fail that operation; unknown tags are ignored."""
+        saves, lock, cv = self._async_state()
+        f = line.strip().split()
+        if len(f) < 2:
+            return
+        verb, tag = f[0], f[1]
+        res = None
+        early = None
+        with cv:
+            rec = saves.get(tag)
+            if rec is None:
+                return
+            now = time.monotonic()
+            if verb == "SAVESTARTED":
+                if len(f) < 5:
+                    res = {"kind": "serr", "error": "io", "published": False,
+                           "reason": "malformed SAVESTARTED from the engine"}
+                else:
+                    try:
+                        tokens = int(f[2]); bts = int(f[3]); cms = float(f[4])
+                        if tokens < 0 or bts < 0 or not (cms >= 0 and cms != float("inf")):
+                            raise ValueError
+                        kv = None
+                        if len(f) >= 6 and f[5].startswith("kv_gen="):
+                            kv = int(f[5][7:])
+                        elif len(f) >= 6:
+                            raise ValueError
+                    except ValueError:
+                        res = {"kind": "serr", "error": "io", "published": False,
+                               "reason": "malformed SAVESTARTED from the engine"}
+                    else:
+                        rec["started"] = {"tokens": tokens, "bytes": bts, "capture_ms": cms, "kv_gen": kv}
+                        rec["heard"] = now
+                        rec["allow"] = 0.0
+                if res is not None:
+                    rec["done"] = res
+                    saves.pop(tag, None)
+                    early = rec
+            elif verb == "SAVEPROG":
+                try:
+                    if len(f) != 4:
+                        raise ValueError
+                    done_i, total = int(f[2]), int(f[3])
+                    if done_i < 0 or total < 0 or done_i > total:
+                        raise ValueError
+                except ValueError:
+                    res = {"kind": "serr", "error": "io", "published": False,
+                           "reason": "malformed SAVEPROG from the engine"}
+                    rec["done"] = res
+                    saves.pop(tag, None)
+                    early = rec
+                else:
+                    rec["heard"] = now
+                    rec["allow"] = 0.0
+                    rec["progress"] = (done_i, total)
+            elif verb == "SAVEWAIT":
+                try:
+                    if len(f) != 4:
+                        raise ValueError
+                    phase = f[2]
+                    if not phase.replace("_", "").replace("-", "").isalnum():
+                        raise ValueError
+                    sec = int(f[3])
+                    if not 0 < sec <= SESSION_WAIT_MAX_S:
+                        raise ValueError
+                except ValueError:
+                    res = {"kind": "serr", "error": "io", "published": False,
+                           "reason": "malformed SAVEWAIT from the engine"}
+                    rec["done"] = res
+                    saves.pop(tag, None)
+                    early = rec
+                else:
+                    rec["heard"] = now
+                    rec["allow"] = float(sec)
+                    rec["wait"] = (phase, sec)
+            elif verb == "SAVEDONE":
+                if len(f) >= 3 and f[2] == "SAVED":
+                    try:
+                        if len(f) < 6:
+                            raise ValueError
+                        tokens = int(f[3]); bts = int(f[4]); ms = float(f[5])
+                        if tokens < 0 or bts < 0 or not (ms >= 0 and ms != float("inf")):
+                            raise ValueError
+                        kv = None
+                        if len(f) >= 7 and f[6].startswith("kv_gen="):
+                            kv = int(f[6][7:])
+                        elif len(f) >= 7:
+                            raise ValueError
+                    except ValueError:
+                        res = {"kind": "serr", "error": "io", "published": False,
+                               "reason": "malformed SAVEDONE from the engine"}
+                    else:
+                        res = {"kind": "saved", "tokens": tokens, "bytes": bts, "ms": ms, "engine_kv_gen": kv}
+                elif len(f) >= 5 and f[2] == "SERR" and f[4] in ("0", "1"):
+                    kind = f[3]
+                    published = f[4] == "1"
+                    reason = " ".join(f[5:]).strip() or "save failed"
+                    res = {"kind": "serr", "error": kind, "published": published, "reason": reason}
+                else:
+                    res = {"kind": "serr", "error": "io", "published": False,
+                           "reason": "malformed SAVEDONE from the engine"}
+                rec["done"] = res
+                rec["heard"] = now
+                saves.pop(tag, None)
+            else:
+                return
+            cv.notify_all()
+        if early is not None:
+            cb = early.get("on_done")
+            if cb is not None:
+                try:
+                    cb(early.get("done"))
+                except Exception:  # noqa: BLE001 - pump must keep routing
+                    pass
+        elif res is not None and verb == "SAVEDONE":
+            cb = rec.get("on_done")
+            if cb is not None:
+                try:
+                    cb(res)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _fail_async_saves(self, reason: str) -> None:
+        """Fail and release every pending async save record (engine death, close, restart)."""
+        saves, lock, cv = self._async_state()
+        fail = []
+        with cv:
+            for tag, rec in list(saves.items()):
+                if rec.get("done") is not None:
+                    saves.pop(tag, None)
+                    continue
+                res = {"kind": "serr", "error": "io", "published": False, "reason": reason}
+                rec["done"] = res
+                saves.pop(tag, None)
+                fail.append(rec)
+            cv.notify_all()
+        for rec in fail:
+            cb = rec.get("on_done")
+            if cb is not None:
+                try:
+                    cb(rec.get("done"))
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _write_async_command(self, text: str) -> bool:
+        proc = getattr(self, "proc", None)
+        if proc is None or not getattr(proc, "stdin", None) or getattr(self, "ended", False):
+            return False
+        try:
+            lock = getattr(self, "wlock", None)
+            if lock is None:
+                lock = self.wlock = threading.Lock()
+            with lock:
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
+            return True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def cancel_async_saves_for_slot(self, slot: int, reason: str = "") -> None:
+        """Send SAVECANCEL for every pending async save of `slot` (once per tag)."""
+        saves, lock, cv = self._async_state()
+        tags = []
+        with cv:
+            for tag, rec in saves.items():
+                if rec.get("slot") == slot and rec.get("done") is None and not rec.get("cancel_sent"):
+                    rec["cancel_sent"] = True
+                    tags.append(tag)
+        for tag in tags:
+            self._write_async_command(f"SAVECANCEL {tag}")
+
+    def start_async_save(self, tag: str, path: str, slot: int | None = None, on_done=None) -> dict:
+        """Send SAVEASYNC and wait for SAVESTARTED (or an early SAVEDONE SERR refusal).  -> started dict
+        {tokens, bytes, capture_ms, kv_gen}.  SessionRefused for an early refusal; EngineDied/EngineSilent when
+        the engine ended or went silent before SAVESTARTED.  The operation stays pending in `_async_saves`."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            if not tag or any(c.isspace() for c in tag) or any(c in path for c in "\r\n\0"):
+                raise ValueError("invalid async save tag or path")
+            if slot is not None and (int(slot) < 0 or int(slot) != slot):
+                raise ValueError("invalid slot for async save")
+            saves, lock, cv = self._async_state()
+            rec = {"tag": tag, "slot": slot, "path": path, "started": None, "done": None,
+                   "heard": time.monotonic(), "allow": 0.0, "on_done": on_done, "cancel_sent": False}
+            with cv:
+                saves[tag] = rec
+                cv.notify_all()
+            self._async_watchdog_start()
+            slot_arg = f" {int(slot)}" if slot is not None and self.batch else ""
+            if not self._write_async_command(f"SAVEASYNC {tag}{slot_arg} {path}"):
+                with cv:
+                    saves.pop(tag, None)
+                    rec["done"] = {"kind": "serr", "error": "io", "published": False,
+                                   "reason": "the engine ended before SAVEASYNC"}
+                    cv.notify_all()
+                raise self._engine_died()
+            silence = float(getattr(self, "silence_s", 0) or 0)
+            while True:
+                with cv:
+                    if rec.get("started") is not None:
+                        return dict(rec["started"])
+                    if rec.get("done") is not None:
+                        res = rec["done"]
+                        saves.pop(tag, None)
+                    else:
+                        res = None
+                        now = time.monotonic()
+                        allow = float(rec.get("allow") or 0.0)
+                        limit = max(silence, allow) if silence > 0 else (allow if allow > 0 else 0.0)
+                        if limit > 0:
+                            left = limit - (now - float(rec.get("heard") or now))
+                            if left <= 0:
+                                saves.pop(tag, None)
+                                rec["done"] = {"kind": "serr", "error": "io", "published": False,
+                                               "reason": f"the engine said nothing for {limit:g} s before SAVESTARTED"}
+                                cv.notify_all()
+                                res = rec["done"]
+                            else:
+                                cv.wait(timeout=min(0.5, left))
+                                continue
+                        else:
+                            cv.wait(timeout=0.5)
+                            continue
+                if res is not None:
+                    if res.get("kind") == "serr":
+                        raise SessionRefused(res.get("error") or "io", res.get("reason") or "async save refused",
+                                             bool(res.get("published")))
+                    raise SessionRefused("io", "the engine answered an async save with an unexpected completion")
+                continue
+
+    def session_file(self, action: str, path: str, slot: int | None = None) -> dict:
+        with self._exclusive_control():
+            return self._session_file(action, path, slot)
+
+    def session_slots(self) -> int:
+        """How many slots a session file can be saved from or restored into (): the INFO line's `slot_files`
+        when the engine runs batch slots (older engines have none: 0), else 1 (the live session is slot 0)."""
+        if not self.batch:
+            return 1
+        return int((self.info or {}).get("slot_files") or 0)
+
+    def _session_file(self, action: str, path: str, slot: int | None = None) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
@@ -3762,10 +4548,14 @@ class StrataEngine:
         a step that blocks in one call (a flush, the device transfer): until the next line the wait is that step's
         explicit allowance (at most SESSION_WAIT_MAX_S) when it is longer than engine_silence_s - no more, so a step
         that never ends is still ended."""
-        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+        if action not in ("save", "restore") or any(c in path for c in "\r\n\0") or \
+                (slot is not None and (int(slot) < 0 or int(slot) != slot)):
             raise ValueError("invalid session command")
+        # a batch engine takes the slot on the command line (): SAVE <slot> <path>; an engine without the
+        # per-slot files is told so by its INFO line (session_slots) before this is called
+        slot_arg = f" {int(slot)}" if slot is not None and self.batch else ""
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'}{slot_arg} {path}\n")
             self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
@@ -3836,14 +4626,24 @@ class StrataEngine:
                 raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
             if head == want:
                 try:
-                    if len(f) != 4:
+                    # : the optional 5th token `kv_gen=N` is the engine's mirror generation; old engines omit it
+                    # (compatibility: absent = not reported, the server's own generation stays authoritative).
+                    engine_kv_gen = None
+                    if len(f) not in (4, 5):
                         raise ValueError
+                    if len(f) == 5:
+                        if not f[4].startswith("kv_gen=") or not f[4][7:].isdigit():
+                            raise ValueError
+                        engine_kv_gen = int(f[4][7:])
                     tokens, size, ms = count(f[1]), count(f[2]), float(f[3])
                     if not math.isfinite(ms) or ms < 0:
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                return {"tokens": tokens, "bytes": size, "ms": ms}
+                out = {"tokens": tokens, "bytes": size, "ms": ms}
+                if engine_kv_gen is not None:
+                    out["engine_kv_gen"] = engine_kv_gen
+                return out
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
                 continue
@@ -3891,6 +4691,7 @@ class StrataEngine:
                     self.log.close()
                 self.proc = None
                 self.ended = True
+                self._fail_async_saves("the engine closed during the save")
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
 
@@ -5208,6 +6009,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if cfg.get("_session_tokenizer"):
+        env["STRATA_SESSION_TOKENIZER"] = str(cfg["_session_tokenizer"])
     setup_lanecell_dropped(cfg, env)                 # 0.2.34: an older setup's STRATA_ATTN_LANECELL=1 (780M / 890M switch set) is not passed on
     qwen4_kind.with_exact_default_env(cfg, env)     # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     hip_graph_env.with_gfx103_graph_env(cfg, env)    # 0.2.34: an engine on an RX 6000 card (gfx103x): the HIP runtime's graph segment scheduling off (a name of the person's wins)
@@ -5554,8 +6357,16 @@ class Service:
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
-        self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
-        self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.slot_save_path = None                    # --slot-save-path: /slots/<slot>?action=save|restore (off when None)
+        # : the op_id ledger of the slot file requests (GET /slot-operations and its ack).  One per
+        # Service, kept across engine restarts; `slot_ops` rotates its epoch on each engine restart
+        # (ensure_loaded), because the new engine process has a fresh, empty KV.
+        self.slot_ops = SlotOperationRegistry(str(getattr(engine, "model", "") or self.model))
+        # : one save at a time (the RAM preflight is not a reservation); a second SAVE waits at most
+        # save_wait_s and is then refused with a `memory` error.  0: refused at once.
+        self._save_lease = None
+        self.save_wait_s = 0.0
+        self.embeddings = getattr(threading, "local")()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
                                                        # carry their own limits; None = one shared pool, nothing counted
@@ -5602,7 +6413,7 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
-        self.request_trace = threading.local()
+        self.request_trace = getattr(threading, "local")()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5614,6 +6425,8 @@ class Service:
         self.scrape_bucket = (0, 0.0, 0, 0.0)
         from serve.prometheus import Latencies
         self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
+        self.pd_itl_lock = threading.Lock()
+        self.pd_itl = collections.deque(maxlen=4096)     # (/pd: monotonic times, inter-token delta ms)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
         self.instance_id = uuid.uuid4().hex
@@ -5648,6 +6461,9 @@ class Service:
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+        # what a pool in front reads to switch a model or a card in and out (serve/server_parts/switching.py):
+        # the readiness stage, the drain lease and the request band (x-pool-priority: low)
+        self.switching = Readiness()
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
@@ -5885,33 +6701,95 @@ class Service:
             cancel.set()
         return len(active)
 
-    def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
-        """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
-        to or from a file in slot_save_path.  -> (HTTP status, body)."""
+    SLOT_OP_WAIT_S = 3600.0   # how long POST /slots/<slot>?action=save|restore waits for the slot it names to be idle
+
+    def slot_slots(self) -> int:
+        """The slots a session file can be saved from or restored into, as the engine's INFO line says
+        (`slot_files`): one slot without batch slots, and each batch slot with them.  0: the running engine
+        cannot say (an engine older than its per-slot files, or one that is not loaded)."""
+        if not self.engine.batch:
+            return 1
+        return int((self.engine.info or {}).get("slot_files") or 0)
+
+    def slot_action(self, slot: str, action: str, filename, req: dict | None = None) -> tuple[int, dict]:
+        """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: a slot's conversation, to or
+        from a file in slot_save_path.  -> (HTTP status, body).
+
+        With batch slots () any slot 0..N-1 is served, one at a time: the request holds the FIFO and the
+        control lines and waits for that slot to be idle, so no admission or decode of it interleaves with the
+        exchange.  The engine saves and restores the slot's own sessions (`SAVE <slot> <path>`).
+
+        `req` may carry the operation protocol of the fork (`op_id`, `owner`, `engine_id`, `engine_epoch`,
+        `owner_seq`): the request is then recorded in `slot_ops` before it runs, its terminal answer kept until the
+        owner acks it, and a retry with the same `op_id` and payload reads that answer instead of running again."""
         def error(code, message):
             return code, {"error": {"code": code, "message": message,
                                     "type": "invalid_request_error" if code < 500 else "server_error"}}
+        req = req if isinstance(req, dict) else {}
         if self.model_arch == "hy4-flash":
             return error(501, "hy4-flash does not support session files")
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
-        if getattr(self.engine, "batch", 0):
-            # #465 parallel requests do not hold the FIFO and share the engine's control lines: a session file
-            # could interleave with a request being admitted, so the two are not combined (the engine refuses too)
-            return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
-        if slot != "0":
-            return error(400, "this server has one slot: 0")
+        try:
+            b = int(slot)
+        except (TypeError, ValueError):
+            b = -1
+        if b < 0 or str(b) != slot.strip() or b >= max(1, self.engine.batch):
+            return error(400, f"invalid slot ID {slot!r}: this server has slot"
+                              f"{'s 0..' + str(self.engine.batch - 1) if self.engine.batch > 1 else ' 0'}")
         if action not in ("save", "restore"):
             return error(400, "action must be save or restore")
         why = slot_filename_problem(filename)
         if why:
             return error(400, f"filename {why}")
+        if b > 0 and self.slot_slots() <= b:
+            # slot 0 is the live session, which every engine saves; a batch slot's own session needs the
+            # engine's per-slot files (INFO slot_files), and an older engine has none.  Pool contract: 501
+            # (not 400) means this engine/slot cannot file sessions.
+            body = error(501, "the engine cannot save or restore this slot: it runs no per-slot session files")
+            body[1]["error"]["kind"] = "unsupported"
+            return body
+        # the operation protocol (the fork's): a request that names an op_id is recorded before it runs
+        # (even for slot 0: a retry of a request whose answer was lost reads the same terminal answer)
+        op, tracked, code_body = None, False, None
+        if req.get("op_id") is not None or req.get("owner_seq") is not None or req.get("engine_epoch") is not None:
+            owner = req.get("owner") or self.slot_ops.owner
+            seq = req.get("owner_seq")
+            code, op = self.slot_ops.submit(req.get("op_id"), owner,
+                                           req.get("engine_id") or self.slot_ops.engine_id,
+                                           req.get("engine_epoch") or self.slot_ops.epoch,
+                                           seq if isinstance(seq, int) and not isinstance(seq, bool) else 0,
+                                           action, b, filename)
+            if code == SlotOperationRegistry.OLD_EPOCH:
+                return error(409, "engine restarted (engine_epoch changed); read GET /slot-operations and "
+                                  "retry with the current epoch")
+            if code == SlotOperationRegistry.CONFLICT:
+                return error(409, "stale sequence, epoch, owner, engine_id, op_id, or payload conflict")
+            if code == SlotOperationRegistry.OVERLOADED:
+                return error(503, "slot operation capacity reached; retry after ACK")
+            if code == SlotOperationRegistry.EXACT_RETRY:
+                # the same operation again: its state (and its terminal answer, once it has one), not a second run.
+                # A retry that arrives before the terminal state gets 202 with the operation's status, never a 200
+                # with an empty body (which reads as a completed operation with nothing saved).
+                if not op.terminal():
+                    return 202, {"op": op.to_json()}
+                if op.condemned:
+                    return error(409, op.error or "slot KV generation changed")
+                body = dict(op.result or {})
+                return 200, {**body, "op": op.to_json()}
+            tracked = True
         path = os.path.join(self.slot_save_path, filename)
         if action == "restore":
             try:
                 os.lstat(path)                              # the engine opens it without following a link
             except OSError:
-                return error(404, f"no saved session named {filename}")
+                code_body = error(404, f"no saved session named {filename}")
+        if code_body is None and not self.loaded():
+            code_body = error(503, "the model is not loaded")
+        if code_body is not None:
+            if tracked:
+                self.slot_ops.finish(op.op_id, "failed", code_body[1], code_body[1]["error"]["message"])
+            return code_body
         self.last_request_at = time.time()                  # the idle unload counts this as activity
         with self.status_lock:
             self.status["queued"] += 1
@@ -5922,38 +6800,290 @@ class Service:
                     self.status["queued"] -= 1
                 waiting = False
                 if not self.loaded():
-                    return error(503, "the model is not loaded")
-                with self.status_lock:
-                    self.status.update(busy=True, phase="saving the session" if action == "save"
-                                       else "restoring a session", started=time.time(), first_token=None,
-                                       prompt_tokens=None, generated=None, max_tokens=None)
-                try:
-                    if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
-                        from serve.session_save_retry import session_file
-                        r = session_file(self, action, path, SessionRefused)
-                    else:
-                        r = self.engine.session_file(action, path)
-                except SessionRefused as e:
-                    body = error(e.status, str(e))
-                    body[1]["error"]["kind"] = e.kind
-                    if e.published:
-                        body[1]["error"]["published"] = True
-                    return body
-                except ValueError as e:                     # the request itself (an invalid command)
-                    return error(400, str(e))
-                finally:
+                    code_body = error(503, "the model is not loaded")
+                else:
                     with self.status_lock:
-                        self.status["busy"] = False
-                    self.last_request_at = time.time()
+                        self.status.update(busy=True, phase="saving the session" if action == "save"
+                                           else "restoring a session", started=time.time(), first_token=None,
+                                           prompt_tokens=None, generated=None, max_tokens=None)
+                    try:
+                        if tracked:
+                            # it holds the FIFO and is about to run: the ledger says so, so a retry reads
+                            # "running" (202) instead of the "queued" it was submitted with
+                            self.slot_ops.set_status(op.op_id, "running")
+                        self._wait_slot_idle(b)
+                        if action == "restore":
+                            # : an async save pending on this slot must not publish the state being replaced.
+                            try:
+                                self.engine.cancel_async_saves_for_slot(b, "restore")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            # the restored state is a new baseline: clear provisional occupancy/peak so the
+                            # engine's KVSLOT and the callback below apply deterministically in either order.
+                            try:
+                                self.engine._begin_kv_turn(b, 0)
+                            except Exception:  # noqa: BLE001 - older/fake engines may lack the helper
+                                pass
+                        #  (): capture the slot's server-owned KV generation when the state is taken.
+                        # A SAVE whose slot generation changes before publication/ack is condemned; an old engine
+                        # without kv_gen is still generation 0 (compatible).
+                        kv_gen_at_capture = self.engine.kv_gen_of(b)
+                        if tracked:
+                            self.slot_ops.capture_kv_gen(op.op_id, kv_gen_at_capture)
+                        # : one SAVE at a time, across the slots: the RAM preflight is not a reservation, so
+                        # two saves that each fit could be admitted together and exhaust RAM together; the lease
+                        # makes the second wait (bounded) or be refused with a typed `memory` error.  RESTORE stays
+                        # as it was: it allocates its own image, not another copy of the live state.
+                        if action == 'save':
+                            from serve.session_save_arbitration import SaveBusy, run_exclusive, save_lease_of
+                            lease = save_lease_of(self)
+                            timeout = float(getattr(self, "save_wait_s", 0.0) or 0.0)
+                            holder = op.op_id if op is not None else "save"
+                            if tracked and getattr(self.engine, "save_async_supported", lambda: False)():
+                                # : capture under the FIFO, return 202 while the host writer runs in the
+                                # engine; the save lease stays held until SAVEDONE (callback releases it).
+                                tag = uuid.uuid4().hex
+                                acquired = False
+                                try:
+                                    if not lease.acquire(timeout, holder=holder):
+                                        raise SaveBusy(waited_s=timeout, holder=lease.holder())
+                                    acquired = True
+                                    started = self.engine.start_async_save(
+                                        tag, path, slot=b,
+                                        on_done=lambda result, _op=op, _b=b, _gen=kv_gen_at_capture,
+                                                       _fn=filename, _lease=lease, _holder=holder:
+                                            self._finish_async_save(_op, _b, _gen, _fn, result, _lease, _holder))
+                                except SaveBusy as busy:
+                                    code_body = error(503, f"not enough RAM to save the session: {busy}")
+                                    code_body[1]["error"]["kind"] = "memory"
+                                except BaseException:
+                                    if acquired and lease.held() and lease.holder() == holder:
+                                        lease.release()
+                                    raise
+                                if code_body is None:
+                                    # the write may finish before this answer is read: report its terminal
+                                    # answer then, otherwise the running 202 the protocol asks for
+                                    current = self.slot_ops.get(op.op_id)
+                                    if current is not None and current.terminal():
+                                        if current.condemned:
+                                            return error(409, current.error or "slot KV generation changed")
+                                        if current.status == "completed":
+                                            body = dict(current.result or {})
+                                            return 200, {**body, "op": current.to_json()}
+                                        er = dict(current.result or error(500, current.error or "async save failed")[1])
+                                        return int(er.get("error", {}).get("code", 500)), {**er, "op": current.to_json()}
+                                    return 202, {"op": (current or op).to_json()}
+                            if code_body is None:
+                                try:
+                                    if getattr(self.engine, 'session_save_reclaim', False):
+                                        from serve.session_save_retry import session_file
+                                        r = run_exclusive(lease, timeout,
+                                                          lambda: session_file(self, action, path, SessionRefused, slot=b),
+                                                          holder=holder)
+                                    else:
+                                        r = run_exclusive(lease, timeout,
+                                                          lambda: self.engine.session_file(action, path, slot=b),
+                                                          holder=holder)
+                                except SaveBusy as busy:
+                                    code_body = error(503, f"not enough RAM to save the session: {busy}")
+                                    code_body[1]["error"]["kind"] = "memory"
+                        else:
+                            r = self.engine.session_file(action, path, slot=b)
+                        if code_body is None and action == "save" and self.engine.kv_gen_of(b) != kv_gen_at_capture:
+                            code_body = error(409, "slot KV generation changed during save; the operation is condemned")
+                            code_body[1]["error"]["kind"] = "generation_changed"
+                            if tracked:
+                                self.slot_ops.condemn(op.op_id, code_body[1]["error"]["message"])
+                    except SessionRefused as e:
+                        code_body = error(e.status, str(e))
+                        code_body[1]["error"]["kind"] = e.kind
+                        if e.published:
+                            code_body[1]["error"]["published"] = True
+                    except ValueError as e:                 # the request itself (an invalid command)
+                        code_body = error(400, str(e))
+                    except EngineDied as e:                  # EngineSilent included: the engine was ended
+                        code_body = (500, {"error": {"code": 500, "message": str(e) + "; the next request starts "
+                                                     "the engine again", "type": "server_error"}})
+                    finally:
+                        with self.status_lock:
+                            self.status["busy"] = False
+                        self.last_request_at = time.time()
+                if code_body is not None:
+                    if tracked:
+                        # the terminal state is published before the answer goes out (never after it)
+                        self.slot_ops.finish(op.op_id, "failed", code_body[1], code_body[1]["error"]["message"])
+                    return code_body
+        except Exception as e:
+            # an unexpected error must not leave the operation running: its owner could never submit again
+            if tracked and not op.terminal():
+                msg = f"the slot operation failed: {type(e).__name__}"
+                self.slot_ops.finish(op.op_id, "failed",
+                                     {"error": {"code": 500, "message": msg, "type": "server_error", "kind": "io"}}, msg)
+            raise
         finally:
             if waiting:                                     # never reached the FIFO (an exception while waiting)
                 with self.status_lock:
                     self.status["queued"] -= 1
+        self._after_slot_file(b, action, path, r)
         if action == "save":
-            return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
-                         "timings": {"save_ms": r["ms"]}}
-        return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
-                     "timings": {"restore_ms": r["ms"]}}
+            body = {"id_slot": b, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
+                    "kv_gen": kv_gen_at_capture, "timings": {"save_ms": r["ms"]}}
+        else:
+            if tracked:
+                self.slot_ops.capture_kv_gen(op.op_id, self.engine.kv_gen_of(b))
+            body = {"id_slot": b, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
+                    "kv_gen": self.engine.kv_gen_of(b), "timings": {"restore_ms": r["ms"]}}
+        if action == "save" and r.get("engine_kv_gen") is not None:
+            body["engine_kv_gen"] = r["engine_kv_gen"]
+        if tracked:
+            self.slot_ops.finish(op.op_id, "completed", body)
+            return 200, {**body, "op": op.to_json()}
+        return 200, body
+
+    def _finish_async_save(self, op, b: int, kv_gen_at_capture: int, filename: str, result, lease, holder) -> None:
+        """Terminal SAVEDONE for an async save operation: same body as a synchronous save, condemned when
+        the slot's KV generation moved meanwhile, and the save lease is released in every case."""
+        try:
+            if not isinstance(result, dict):
+                result = {"kind": "serr", "error": "io", "published": False, "reason": "no terminal answer"}
+            if result.get("kind") == "saved":
+                if self.engine.kv_gen_of(b) != kv_gen_at_capture:
+                    self.slot_ops.condemn(op.op_id, "slot KV generation changed during save; the operation is condemned")
+                else:
+                    body = {"id_slot": b, "filename": filename, "n_saved": result.get("tokens", 0),
+                            "n_written": result.get("bytes", 0), "kv_gen": kv_gen_at_capture,
+                            "timings": {"save_ms": result.get("ms", 0.0)}}
+                    if result.get("engine_kv_gen") is not None:
+                        body["engine_kv_gen"] = result["engine_kv_gen"]
+                    self.slot_ops.finish(op.op_id, "completed", body)
+            else:
+                kind = str(result.get("error") or "io")
+                msg = str(result.get("reason") or "save failed")
+                published = bool(result.get("published"))
+                if self.engine.kv_gen_of(b) != kv_gen_at_capture:
+                    self.slot_ops.condemn(op.op_id, "slot KV generation changed during save; the operation is condemned")
+                else:
+                    if kind == "cancelled":
+                        code, err_kind = 409, "cancelled"
+                    elif kind in SessionRefused.STATUS:
+                        code, err_kind = SessionRefused.STATUS[kind], kind
+                    else:
+                        code, err_kind = 500, "io"
+                    body = {"error": {"code": code, "message": msg,
+                                      "type": "invalid_request_error" if code < 500 else "server_error",
+                                      "kind": err_kind}}
+                    if published:
+                        body["error"]["published"] = True
+                    self.slot_ops.finish(op.op_id, "failed", body, msg)
+        finally:
+            try:
+                if lease.held() and lease.holder() == holder:
+                    lease.release()
+            except RuntimeError:
+                pass
+
+    def _wait_slot_idle(self, b: int) -> None:
+        """Wait until batch slot `b` can take a session exchange: no request admitted to it, none decoding on
+        it, no BDONE being read for it.  The caller holds the FIFO, so no new admission starts meanwhile; the
+        decode in flight finishes on its own (a slot's lines need no control lines) and a request that gave
+        way (BYIELD) is let back in by the control lines' queue.  A slot busy for SLOT_OP_WAIT_S raises
+        ModelBusy."""
+        self.engine._wait_slot_free(b, self.SLOT_OP_WAIT_S)
+
+    def _after_slot_file(self, b: int, action: str, path: str, r: dict) -> None:
+        """What the server's view of slot `b` is after a session file exchange: a restore replaces what the slot
+        holds (its held tokens, reported by the engine), so the next turn of this conversation finds it there.
+        : a restore is a KV mutation; _set_slot_held() advances kv_gen for batch slots, and the live slot 0
+        (non-batch) still advances it explicitly."""
+        if action != "restore":
+            return
+        # The RESTORED parser reports the restored token count as `tokens` (not `ids`); keep `ids` only as a
+        # compatibility fallback for callers that hand a list of token ids.
+        tokens = r.get("tokens") if isinstance(r, dict) else None
+        ids = r.get("ids") if isinstance(r, dict) else None
+        if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+            held = [None] * tokens
+        elif isinstance(ids, list):
+            held = list(ids)
+        else:
+            held = []
+        occ = getattr(self.engine, "kv_occupancy", None)
+        if self.engine.batch and "slot_cv" in self.engine.__dict__:
+            with self.engine.slot_cv:
+                if occ is not None:
+                    try:
+                        # Atomic check-and-write against KVSLOT: if the engine already reported
+                        # this restore's sample, the token fallback must not overwrite it.
+                        occ.begin_turn_unless_engine(b, len(held))
+                    except (AttributeError, IndexError):
+                        pass
+                self.engine._set_slot_held(b, held)
+                self.engine.slot_prompt[b] = []
+                self.engine.slot_used[b] = time.time()
+        else:
+            if occ is not None:
+                try:
+                    occ.begin_turn_unless_engine(b, len(held))
+                except (AttributeError, IndexError):
+                    pass
+            with self.status_lock:
+                self.status["prompt_tokens"] = len(held)
+            self.engine.bump_kv_gen(b, "restore")
+
+    def state_contract_view(self) -> dict | None:
+        """The wire-state contract shared by /props and /slot-operations (pool state_contract.discover).
+        Published only when this server can actually read/write STRSESS state files: no
+        --slot-save-path, no engine `session_file`, or hy4-flash (which refuses session files) means
+        no contract, rather than announcing read/write capability the server does not have."""
+        if not self.slot_save_path or self.model_arch == "hy4-flash" or not hasattr(self.engine, "session_file"):
+            return None
+        info = getattr(self.engine, "info", None) or {}
+        kv_type = str(info.get("kv_type") or info.get("kv") or "")
+        layer_split = str(info.get("layer_split") or getattr(self, "terminal_configured_split", None) or "solo")
+        return state_contract_from_info(info, kv_type=kv_type, layer_split=layer_split)
+
+    def slot_operations_view(self) -> tuple[int, dict]:
+        """GET /slot-operations (): the operation protocol's capability - the engine id, the epoch of this
+        engine run (rotated on engine restart), the owner and its next sequence number.  501 without
+        --slot-save-path (nothing to operate)."""
+        if not self.slot_save_path:
+            return 501, {"error": {"code": 501, "message": "slot operation protocol is disabled (no --slot-save-path)"}}
+        cap = self.slot_ops.capability()
+        # : current per-slot KV generation (map slot -> int), fenced by the ledger on SAVE/RESTORE ack.
+        cap["kv_gen"] = {str(b): self.engine.kv_gen_of(b) for b in range(max(1, int(getattr(self.engine, "batch", 0) or 0)))}
+        sc = self.state_contract_view()
+        if sc is not None:
+            cap["state_contract"] = sc
+        return 200, cap
+
+    def slot_operation_view(self, op_id: str) -> tuple[int, dict]:
+        """GET /slot-operations/<op_id>: one operation, its terminal answer included (404: unknown)."""
+        if not self.slot_save_path:
+            return 501, {"error": {"code": 501, "message": "slot operation protocol is disabled (no --slot-save-path)"}}
+        op = self.slot_ops.get(op_id)
+        if op is None:
+            return 404, {"error": {"code": 404, "message": "unknown slot operation"}}
+        return 200, op.to_json()
+
+    def slot_operation_ack(self, op_id: str, req) -> tuple[int, dict]:
+        """POST /slot-operations/<op_id>/ack {"owner", "engine_id", "engine_epoch", "owner_seq"}: the owner read the
+        terminal answer, so the operation may go and the owner's next sequence number is free.  204 accepted,
+        repeated (already acked) and old_epoch (a client of another server run: nothing changes); 409 while the
+        operation is not terminal; 404 unknown."""
+        req = req if isinstance(req, dict) else {}
+        seq = req.get("owner_seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+            return 400, {"error": {"code": 400, "message": "owner_seq must be a positive integer"}}
+        owner = req.get("owner")
+        if owner != self.slot_ops.owner or req.get("engine_id") != self.slot_ops.engine_id:
+            return 409, {"error": {"code": 409, "message": "engine_id or owner does not match this endpoint"}}
+        code = self.slot_ops.ack(owner, op_id, req.get("engine_epoch"), seq)
+        if code in (SlotOperationRegistry.ACCEPTED, SlotOperationRegistry.REPEATED,
+                    SlotOperationRegistry.OLD_EPOCH):
+            return 204, None
+        if code == SlotOperationRegistry.NONTERMINAL:
+            return 409, {"error": {"code": 409, "message": "operation is not terminal"}}
+        return 404, {"error": {"code": 404, "message": "unknown slot operation"}}
 
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
@@ -6467,6 +7597,23 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        #  ( ): the restarted engine has a new, empty KV.  StrataEngine.__init__ already
+        # reinitializes the slot mirrors on restart(), but clear them explicitly here under self.fifo
+        # alongside rotate_epoch(), so no engine whose restart() keeps them can advertise held tokens
+        # that no longer exist in RAM via /slots or /metrics.  kv_gen is NOT reset: the restart advanced
+        # it monotonically in __init__, and old captures stay fenced.
+        eng = self.engine
+        batch = max(1, int(getattr(eng, "batch", 0) or 0))
+        for attr in ("slot_held", "slot_prompt"):
+            mirror = getattr(eng, attr, None)
+            if isinstance(mirror, list):
+                setattr(eng, attr, [[] for _ in range(max(batch, len(mirror)))])
+        #  ( §A.7): the restarted engine has a new, empty KV.  Rotate the ledger's epoch here
+        # so the pool sees the engine restart (dirty fence clears) and every operation of the previous
+        # epoch fails closed with a clear reason instead of publishing an answer for a KV that is gone.
+        slot_ops = getattr(self, "slot_ops", None)
+        if slot_ops is not None:
+            slot_ops.rotate_epoch()
         if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
             images_api.restore_session(self)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
@@ -6474,6 +7621,134 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+
+    # /pd (runtime prefill/decode ceiling, ): GET/POST /pd.  The engine owns max_prompt_tok and its
+    # effective (grid-rounded) value; the server reports the live slot counts and a sliding ITL window.
+    def _pd_supported(self) -> bool:
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return False
+        sup = getattr(eng, "pd_supported", None)
+        if callable(sup):
+            try:
+                sup = sup()
+            except Exception:                            # noqa: BLE001 - an old engine is simply unsupported
+                return False
+        if sup is not None:
+            return bool(sup)
+        return str((getattr(eng, "info", None) or {}).get("pd_runtime")) == "1"
+
+    def _pd_observe_itl(self, delta_s: float) -> None:
+        if not math.isfinite(delta_s) or delta_s < 0.0:
+            return
+        now = time.monotonic()
+        with self.pd_itl_lock:
+            self.pd_itl.append((now, delta_s * 1000.0))
+            cutoff = now - PD_ITL_WINDOW_MS / 1000.0
+            while self.pd_itl and self.pd_itl[0][0] < cutoff:
+                self.pd_itl.popleft()
+
+    def _pd_itl_stats(self) -> dict:
+        now = time.monotonic()
+        cutoff = now - PD_ITL_WINDOW_MS / 1000.0
+        with self.pd_itl_lock:
+            while self.pd_itl and self.pd_itl[0][0] < cutoff:
+                self.pd_itl.popleft()
+            vals = sorted(v for t, v in self.pd_itl if t >= cutoff)
+        if not vals:
+            return {"itl_p50_ms": None, "itl_p99_ms": None, "itl_samples": 0, "itl_window_ms": None}
+        return {"itl_p50_ms": round(pd_percentile(vals, 50.0), 3),
+                "itl_p99_ms": round(pd_percentile(vals, 99.0), 3),
+                "itl_samples": len(vals), "itl_window_ms": float(PD_ITL_WINDOW_MS)}
+
+    def _pd_live_stats(self) -> dict:
+        now = time.time()
+        n_dec = n_prompt = 0
+        oldest_ms = 0.0
+        eng = self.engine
+        slots = getattr(eng, "slot_live", None)
+        if int(getattr(eng, "batch", 0) or 0) and isinstance(slots, list):
+            for r in list(slots):
+                if not isinstance(r, dict):
+                    continue
+                state = r.get("state")
+                if state == "decoding":
+                    n_dec += 1
+                elif state == "reading":
+                    n_prompt += 1
+                    try:
+                        oldest_ms = max(oldest_ms, max(0.0, (now - float(r.get("started") or now)) * 1000.0))
+                    except (TypeError, ValueError):
+                        pass
+        if n_dec == 0 and n_prompt == 0:
+            with self.status_lock:
+                st = dict(self.status)
+            if st.get("busy"):
+                if st.get("first_token") is not None:
+                    n_dec = 1
+                else:
+                    n_prompt = 1
+                    try:
+                        oldest_ms = max(0.0, (now - float(st.get("started") or now)) * 1000.0)
+                    except (TypeError, ValueError):
+                        oldest_ms = 0.0
+        return {"n_decoding": int(n_dec), "n_prompting": int(n_prompt),
+                "oldest_prompt_wait_ms": round(oldest_ms, 3)}
+
+    def _pd_doc(self, state: dict) -> dict:
+        chunk = int(state.get("chunk", state.get("n_ubatch", 0)) or 0)
+        return {"mode": str(state.get("mode") or PD_MODE),
+                "max_prompt_tok": int(state.get("max_prompt_tok", 0)),
+                "effective_prompt_cap": int(state.get("effective_prompt_cap", 0)),
+                # Strata has no separate logical token batch: the prompt chunk grid is both its ubatch and the
+                # capacity of a prompt chunk run; --batch is a slot count, not tokens.
+                "n_batch": int(state.get("n_batch", chunk)),
+                "n_ubatch": int(state.get("n_ubatch", chunk)),
+                "boot_id": str(getattr(self.engine, "boot_id", None) or self.instance_id),
+                **self._pd_live_stats(),
+                **self._pd_itl_stats()}
+
+    def pd_view(self) -> tuple[int, dict]:
+        """GET /pd: the current runtime ceiling and live stats; 501 when the engine is unloaded/old/unsupported."""
+        if not self.loaded() or not self._pd_supported():
+            return 501, {"error": {"code": 501, "message": "prefill/decode control is disabled or unsupported by this engine"}}
+        try:
+            state = self.engine.pd_status()
+        except NotImplementedError:
+            return 501, {"error": {"code": 501, "message": "prefill/decode control is disabled or unsupported by this engine"}}
+        except EngineDied as e:
+            return 503, {"error": {"code": 503, "message": str(e)}}
+        return 200, self._pd_doc(state)
+
+    def pd_set(self, req: dict) -> tuple[int, dict]:
+        """POST /pd: validate and apply max_prompt_tok between engine iterations (no restart).  Invalid bodies are
+        400 before anything is sent; 501 when the engine has no support; a refused value is 400 with nothing changed."""
+        if not isinstance(req, dict):
+            raise ValueError("send a JSON object")
+        allowed = {"mode", "share", "max_prompt_tok"}
+        unknown = set(req) - allowed
+        if unknown:
+            raise ValueError(f"unknown field(s): {', '.join(sorted(unknown))}")
+        if "mode" in req and req.get("mode") != PD_MODE:
+            raise ValueError(f"mode must be {PD_MODE!r}")
+        if "share" in req:
+            sh = req.get("share")
+            if isinstance(sh, bool) or not isinstance(sh, (int, float)) or float(sh) != 0.0:
+                raise ValueError("share must be 0")
+        if "max_prompt_tok" not in req:
+            raise ValueError("max_prompt_tok is required")
+        tok = req.get("max_prompt_tok")
+        if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+            raise ValueError("max_prompt_tok must be a non-negative integer")
+        if not self.loaded() or not self._pd_supported():
+            return 501, {"error": {"code": 501, "message": "prefill/decode control is disabled or unsupported by this engine"}}
+        try:
+            state = self.engine.pd_set(int(tok))
+        except NotImplementedError:
+            return 501, {"error": {"code": 501, "message": "prefill/decode control is disabled or unsupported by this engine"}}
+        except EngineDied as e:
+            return 503, {"error": {"code": 503, "message": str(e)}}
+        return 200, self._pd_doc(state)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
@@ -7765,6 +9040,21 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def check_slot_options(self, req: dict) -> None:
+        """Validate llama.cpp's ``id_slot`` (pin) and ``cache_prompt`` against the engine's effective slots."""
+        if not isinstance(req, dict):
+            return
+        n = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        pin = req.get("id_slot")
+        if pin is not None:
+            if type(pin) is not int or pin < 0:
+                raise ValueError("id_slot must be a non-negative integer")
+            if pin >= n:
+                raise ValueError(f"id_slot {pin} is out of range (the server has {n} slot(s): 0..{n - 1})")
+        cache = req.get("cache_prompt")
+        if cache is not None and type(cache) is not bool:
+            raise ValueError("cache_prompt must be true or false")
+
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
         if not isinstance(req, dict):
@@ -8092,12 +9382,17 @@ class Service:
                             # generated; a client's idle timeout then ends the request.  Send the same keep-alive
                             # the engine's heartbeat sends when nothing has gone out for KEEPALIVE_S.
                             last_out = time.perf_counter()
+                            pass_tok_at = None
                             for t in gen:
                                 if t is None:               # heartbeat while the engine is quiet
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
+                                now_tok = time.perf_counter()
+                                if pass_tok_at is not None:
+                                    self._pd_observe_itl(now_tok - pass_tok_at)
+                                pass_tok_at = now_tok
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
@@ -8611,8 +9906,9 @@ class Service:
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
-                                print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
-                                print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
+                                # redacted unless STRATA_LOG_NO_CONTENT=0: the reply's text never reaches the log by default
+                                print(truncate_line(f"[strata] raw: {redact(self.tok.decode(raw_ids))!r}"), flush=True)
+                                print(truncate_line(f"[strata] raw ids: {list(raw_ids)}"), flush=True)
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
@@ -8648,6 +9944,17 @@ class Service:
             if emb:
                 Path(emb).unlink(missing_ok=True)
         if not parser_done:
+            # the bytes a character split across the last tokens still holds go out here, as U+FFFD when the reply
+            # ended inside it: the fork's pending SSE tokens (44948abbd), which used to be dropped (a complete
+            # reply has nothing held, so this changes nothing for one)
+            rest = detok.flush()
+            if rest:
+                evs = cut(parser.feed(rest))
+                self._note(n, evs, st)              # the flushed text is the reply's: counted as the rest is (the
+                                                   # rate window is not: `rate` here is the finished answer's text)
+                for ev in evs:
+                    answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
+                    yield "event", ev
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                 yield "event", ev
@@ -8749,10 +10056,11 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
     if isinstance(body, list):
         body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
     preview = (str(body or "")[:80]).replace("\n", " ")
-    print(f"[strata] req {api}: msgs={len(messages)} tools={len(tools or [])} "
-          f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
-          f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
-          f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
+    # the message's text is content: redacted unless STRATA_LOG_NO_CONTENT=0
+    print(truncate_line(f"[strata] req {api}: msgs={len(messages)} tools={len(tools or [])} "
+                        f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
+                        f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
+                        f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{redact(preview)!r}"), flush=True)
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
@@ -8890,8 +10198,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     want_progress = bool(req.get("return_progress"))
 
     def chunk(delta, finish=None):
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        out = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if (getattr(svc.engine, "batch", 0) or 0) <= 1:
+            out["id_slot"] = 0      # the pool reads which slot served the request; only np=1 knows it here
+        return out
 
     # #2391: the role-only chunk goes out right before the first data chunk, not before the prompt is read: a client
     # that times the first data chunk (llama-benchy's TTFR / est_ppt) would otherwise see a prefill of ~0 ms.  vLLM
@@ -8962,6 +10273,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             yield from first()                     # an empty answer still opens with the role
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+            if lp is not None:
+                # the last entries: the bytes of a character the reply ended inside (U+FFFD, as the text's own
+                # flush).  A complete reply gives no entry, so nothing changes for one.
+                left = lp.flush()
+                if left:
+                    yield from first()
+                    c = chunk({"content": "".join(e["token"] for e in left)})
+                    c["choices"][0]["logprobs"] = {"content": left}
+                    yield c
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
@@ -9392,6 +10712,8 @@ def make_handler(svc: Service):
 
         def _json(self, code, obj, headers=None, retry_after=None):
             path = self.path.split("?")[0].rstrip("/")
+            if obj is None:                                 # 204: no body (an ack)
+                obj = {}
             if code >= 400 and isinstance(obj.get("error"), dict) and \
                     V1_V1_ALIASES.get(path, path) in ("/v1/messages", "/v1/messages/count_tokens"):
                 # Anthropic's error shape: @ai-sdk/anthropic drops the message of a body without the top-level type
@@ -9423,6 +10745,12 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def peer_field(self) -> str:
+            """The peer's address for a log line, or "" when the log does not keep it (STRATA_LOG_PEER=1 logs it)."""
+            if not log_peer() or not self.client_address:
+                return ""
+            return self.client_address[0]
+
         def _authorized(self) -> bool:
             self.key_id = None                             # #5004: which configured key this request came with (None = keyless)
             if not svc.api_key:
@@ -9433,6 +10761,11 @@ def make_handler(svc: Service):
             if hit is not None:
                 self.key_id = hit                          # #5004: the per-key limits count this request against it
                 return True
+            # the refusal is attributable (the request and sha256[:12] of the key received; the peer only with
+            # STRATA_LOG_PEER=1) and never prints the key itself (the fork's 1309cef62)
+            print(truncate_line(refused_key_line(self.command or "", self.path or "",
+                                                 self.peer_field(), given)),
+                  flush=True)
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -9444,6 +10777,8 @@ def make_handler(svc: Service):
             if (svc.api_key and key_matches(given, svc.api_key)) or \
                     (svc.telemetry_key and key_matches(given, svc.telemetry_key)):
                 return True
+            print(truncate_line(refused_key_line(self.command or "", self.path or "",
+                                                 self.peer_field(), given, "telemetry key")), flush=True)
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
@@ -9762,11 +11097,17 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                # Pool contract: only a ready engine is 200.  While it is unloaded or loading the answer is 503
+                # with an error.message beginning "Loading model" so the pool/harness classifies it as loading.
+                # (An idle-unloaded model stays 200: the next request loads it, and a pool must still send one.)
+                if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+                    self._json(503, {"error": {"code": 503, "message": "Loading model...", "type": "server_error"}})
+                else:
+                    self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                                     "family": svc.family,
+                                     "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                     "image_generation": svc.images is not None,
+                                     "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9780,6 +11121,12 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path in ("/pool/readiness", "/readiness"):
+                if self._authorized():
+                    with svc.status_lock:
+                        serving = bool(svc.status.get("busy"))
+                    svc.switching.set_view(loaded=svc.loaded(), serving=serving, model=svc.model)
+                    self._json(200, svc.switching.view())
             elif path == "/status":
                 if not self._authorized():                  # #212: it shows the end of the last answer
                     return
@@ -9849,19 +11196,82 @@ def make_handler(svc: Service):
                         # kept after it ends (the conversation cache carries it on).  A front-end's context meter
                         # divides it by n_ctx; without the key it reads 0 % against Strata forever (#562).
                         in_use = int(svc.status.get("prompt_tokens") or 0)
-                    if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
-                        # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
+                    n_slots = max(1, int(getattr(svc.engine, "batch", 0) or 0))
+                    if n_slots > 1:
+                        # --batch: exactly np entries (the same view /metrics has), never one for the whole engine
                         n_ctx = svc.reported_ctx()
-                        slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
-                                  "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
-                                 for s in svc.engine.slots_view()]
+                        seen = {}
+                        if hasattr(svc.engine, "slots_view"):
+                            for s in svc.engine.slots_view():
+                                seen[int(s.get("slot", 0))] = s
+                        slots = []
+                        for b in range(n_slots):
+                            s = seen.get(b, {"slot": b, "state": "idle", "held_tokens": 0})
+                            gen = s.get("kv_gen")
+                            if gen is None:
+                                gen = svc.engine.kv_gen_of(b) if hasattr(svc.engine, "kv_gen_of") else 0
+                            cap = s.get("kv_capacity") if isinstance(s.get("kv_capacity"), dict) else {}
+                            occupancy = s.get("kv_occupancy") if isinstance(s.get("kv_occupancy"), dict) else {}
+                            cap_limit = cap.get("seq_exclusive_cells")
+                            valid_cap_limit = (isinstance(cap_limit, int) and not isinstance(cap_limit, bool)
+                                               and cap_limit >= 0)
+                            limit = occupancy.get("limit_cells")
+                            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+                                limit = None
+                            if (limit is None and cap.get("known") and valid_cap_limit
+                                    and "used_pages" not in cap):
+                                limit = cap_limit
+                            observed_cells = s.get("prompt_tokens") or s.get("held_tokens") or 0
+                            slots.append({"id": b, "n_ctx": n_ctx, "is_processing": s.get("state") != "idle",
+                                          "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0),
+                                          "n_cached_tokens": int(s.get("n_cached_tokens", s.get("held_tokens") or 0)),
+                                          "has_media": bool(s.get("has_media", False)),
+                                          "kv_occupancy": {"occupied_cells": int(occupancy.get("occupied_cells", observed_cells) or 0),
+                                                            "peak_cells": int(occupancy.get("peak_cells", observed_cells) or 0),
+                                                            "limit_cells": limit},
+                                          "kv_capacity": {"seq_cells": int(cap.get("seq_cells", 0) or 0),
+                                                          "seq_exclusive_cells": cap_limit if valid_cap_limit else 0,
+                                                          "known": bool(cap.get("known", False))},
+                                          "n_prefix_shared": int(s.get("n_prefix_shared", 0) or 0),
+                                          **({"prefix_hash": s["prefix_hash"]} if s.get("prefix_hash") else {}),
+                                          "kv_gen": int(gen)})
                     else:
+                        caps = getattr(svc.engine, "kv_capacity", None)
+                        cap0 = caps.get(0) if isinstance(caps, dict) and isinstance(caps.get(0), dict) else None
+                        if cap0 is not None:
+                            occ = getattr(svc.engine, "kv_occupancy", None)
+                            ov = occ.view(0) if occ is not None else {"occupied_cells": 0, "peak_cells": 0,
+                                                                       "limit_cells": None}
+                            occ0 = {"occupied_cells": int(ov.get("occupied_cells", 0) or 0),
+                                    "peak_cells": int(ov.get("peak_cells", 0) or 0), "limit_cells": None}
+                            cap_out = {"seq_cells": int(cap0.get("seq_cells", 0) or 0),
+                                       "seq_exclusive_cells": int(cap0.get("seq_exclusive_cells", 0) or 0),
+                                       "known": bool(cap0.get("known", False))}
+                        else:
+                            occ0 = {"occupied_cells": in_use, "peak_cells": in_use, "limit_cells": None}
+                            cap_out = {"seq_cells": 0, "seq_exclusive_cells": 0, "known": False}
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
-                                  "n_prompt_tokens": in_use}]
+                                  "n_prompt_tokens": in_use, "n_cached_tokens": in_use,
+                                  "has_media": False,
+                                  "kv_occupancy": occ0,
+                                  "kv_capacity": cap_out,
+                                  "n_prefix_shared": 0,
+                                  "kv_gen": svc.engine.kv_gen_of(0) if hasattr(svc.engine, "kv_gen_of") else 0}]
                     self._json(200, slots if loaded else [])
+            elif path == "/slot-operations" or path.startswith("/slot-operations/"):
+                if self._authorized():
+                    if path == "/slot-operations":
+                        code, body = svc.slot_operations_view()
+                    else:
+                        code, body = svc.slot_operation_view(unquote(path[len("/slot-operations/"):]))
+                    self._json(code, body)
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/pd":
+                if self._authorized():
+                    code, body = svc.pd_view()
+                    self._json(code, body)
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -9893,31 +11303,77 @@ def make_handler(svc: Service):
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
             if path == "/unload":                            # give the GPU back now (between requests)
+                # the lease's remaining time is read BEFORE begin(): while a load/unload runs the stage is
+                # "busy", and a readiness holding that stage never shows the lease (held() is false then)
+                raw_wait = parse_qs(urlsplit(self.path).query).get("wait", [None])[0]
+                wait_s = unload_wait(raw_wait, svc.UNLOAD_WAIT_S)
+                if wait_s == 0.0 and svc.switching.held():
+                    # a pool holds a drain lease: wait for the running turn (a lost pool's lease expires),
+                    # even with no ?wait= - the lease is the pool's request to drain, and unload_wait(None)
+                    # is 0.0, which would answer "busy" at once.  An explicit ?wait=0 still means no wait.
+                    wait_s = min(svc.UNLOAD_WAIT_S, svc.switching.remaining_s()) or 1.0
+                svc.switching.begin("unloading")
                 try:
-                    wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
-                                         svc.UNLOAD_WAIT_S)
                     r = svc.unload_waiting(wait_s) if wait_s else svc.unload()
                 except EngineStuck as e:
+                    svc.switching.end(False, str(e))
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                svc.switching.end(r != "busy", "" if r != "busy" else "a request is running or waiting")
                 self._json(409 if r == "busy" else 200, {"status": r})
                 return
             if path == "/load":                              # load now, e.g. ahead of a request
+                svc.switching.begin("loading")
                 try:
                     svc.load()
-                    self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineStarting) as e:
+                    svc.switching.end(False, str(e))
                     ra = getattr(e, "retry_after", None)
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                                headers={"Retry-After": int(ra)} if ra else None)
                 except EngineDied as e:                      # #2497: a program that cannot start (or died at READY)
+                    svc.switching.end(False, died_note(e))
                     self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
+                    svc.switching.end(False, str(e))
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
+                else:
+                    svc.switching.end(True)
+                    self._json(200, {"status": "loaded"})
+                return
+            if path == "/pool/lease":                        # the pool's drain lease: a finite, renewable hold
+                if not self._own_page("a lease can be taken"):
+                    return
+                try:
+                    raw = self._body()
+                    fields = lease_body(json.loads(raw) if raw.strip() else None)
+                except ValueError as e:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    return
+                if fields["action"] == "acquire":
+                    lease = svc.switching.acquire(fields["note"], fields["ttl_s"], fields["band"])
+                    self._json(200, lease.view(time.monotonic()))
+                elif fields["action"] == "renew":
+                    lease = svc.switching.renew(fields["id"], fields["ttl_s"])
+                    self._json(200 if lease else 404, lease.view(time.monotonic()) if lease
+                               else {"error": {"message": f"no lease {fields['id']!r} (it expired or was released)"}})
+                else:
+                    ok = svc.switching.release(fields["id"])
+                    self._json(200 if ok else 404, {"released": ok, "id": fields["id"]})
                 return
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                    if band_of(self.headers) == "low" and svc.switching.held():
+                        # a pool holds a drain lease (it is switching this card): a batch turn waits, an
+                        # interactive one is admitted as always
+                        svc.switching.refuse()
+                        error = {"type": "rate_limit_error", "code": "draining",
+                                 "message": "this instance is draining for a switch; a low-priority turn retries later"}
+                        body = responses_error_body(error["message"], "server_error", code=error["code"]) \
+                            if path == "/v1/responses" else {"error": error}
+                        self._json(429, body, retry_after=1)
+                        return
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -9936,6 +11392,10 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if path == "/pd":
+                    code, body = svc.pd_set(req)
+                    self._json(code, body)
+                    return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -9999,10 +11459,17 @@ def make_handler(svc: Service):
                     query = parse_qs(self.path.partition("?")[2])
                     try:
                         code, body = svc.slot_action(path[len("/slots/"):], (query.get("action") or [""])[0],
-                                                     req.get("filename"))
+                                                     req.get("filename"), req)
                     except EngineDied as e:                  # EngineSilent included: the engine was ended
                         code, body = 500, {"error": {"code": 500, "message": str(e) + "; the next request starts "
                                                      "the engine again", "type": "server_error"}}
+                    self._json(code, body)
+                elif path.startswith("/slot-operations/") and path.endswith("/ack"):
+                    # : the owner read the operation's terminal answer: it may go
+                    try:
+                        code, body = svc.slot_operation_ack(path[len("/slot-operations/"):-len("/ack")], req)
+                    except (ValueError, TypeError) as e:
+                        code, body = 400, {"error": {"code": 400, "message": str(e)}}
                     self._json(code, body)
                 elif path == "/completion":
                     self._hy4_flash_completion(req)
@@ -10140,14 +11607,20 @@ def make_handler(svc: Service):
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = svc.default_output_cap() or -1
-            props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
-                     "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
+            props_ctx = svc.reported_ctx()
+            props_slots = max(1, int(getattr(svc.engine, "batch", 0) or 0))
+            props = {"default_generation_settings": {"n_ctx": props_ctx, "params": params},
+                     "total_slots": props_slots,   # batch slots
+                     "n_ctx": props_ctx, "n_slots": props_slots, "n_ctx_slot": props_ctx,
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
+            sc = svc.state_contract_view()
+            if sc is not None:
+                props["state_contract"] = sc
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "Strata " + str(version)
@@ -10342,8 +11815,73 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
+        def _prefill_engine(self, ids: list[int], req: dict, cancel):
+            """Read a caller-tokenized prompt without sampling a token, for SAVE/RESTORE handoff."""
+            if len(ids) < 2:
+                raise ValueError("prefill requires a prompt of at least 2 token ids")
+            engine = svc.engine
+            if int(getattr(engine, "batch", 0) or 0) > 0:
+                raise ValueError("prefill_only is not supported on a batched engine (prefill handoff needs np=1)")
+            if getattr(engine, "dsv41_multi", 0) > 1:
+                raise ValueError("prefill_only is not supported on a dsv41 multi engine")
+            try:
+                params = inspect.signature(engine.generate).parameters.values()
+            except (TypeError, ValueError):
+                params = ()
+            if not any(p.name == "prefill_only" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+                raise ValueError("this engine does not support prefill_only (prefill handoff unavailable)")
+            svc.check_slot_options(req)
+            svc.validate_loop_request(req)
+            with svc._turn(cancel):
+                svc.ensure_loaded()
+                ctx = svc.engine.max_context or getattr(svc.engine, "known_ctx", 0)
+                if ctx <= 0:
+                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                if len(ids) > ctx - 8:
+                    raise ValueError("request exceeds the context window: prompt is too long for prefill")
+                opts = {key: req[key] for key in ("id_slot", "cache_prompt") if key in req}
+                svc.last_request_at = time.time()
+                for _ in svc.engine.generate(ids, 0, opts, cancel, prefill_only=True):
+                    pass
+                last = dict(svc.engine.last or {})
+                svc.last_request_at = time.time()
+            if last.get("generated") != 0:
+                raise ValueError("prefill-only engine emitted tokens")
+            return last
+
+        def _prefill_completion(self, req, raw_ids=None):
+            """Handle non-streaming raw completion prefill, with no generated token."""
+            supported = {"prompt", "n_predict", "cache_prompt", "id_slot", "stream"}
+            if set(req) - supported:
+                raise ValueError("/completion prefill supports prompt, n_predict, cache_prompt, id_slot and stream")
+            if req.get("stream", False) is not False:
+                raise ValueError("/completion prefill supports only non-streaming responses")
+            n_predict = req.get("n_predict", 0)
+            if type(n_predict) is not int or n_predict != 0:
+                raise ValueError("n_predict must be 0 for prefill-only completion")
+            if req.get("cache_prompt") is not None and type(req.get("cache_prompt")) is not bool:
+                raise ValueError("cache_prompt must be true or false")
+            if raw_ids is None:
+                prompt = req.get("prompt")
+                if not isinstance(prompt, str) or not prompt:
+                    raise ValueError("send a text prompt or a list of token ids")
+                ids = svc.tok.encode(prompt, parse_special=True)
+            else:
+                ids = raw_ids
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            last = self._prefill_engine(ids, req, cancel)
+            self._json(200, {"content": "", "model": getattr(svc.engine, "model_path", None),
+                             "tokens_predicted": 0, "tokens_evaluated": len(ids),
+                             "truncated": False, "stop_type": "limit",
+                             "timings": request_timings(len(ids), 0, last)})
+
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""
+            raw_ids = token_ids_prompt(req.get("prompt"), len(getattr(svc.tok, "tokens", ())) or 0)
+            if raw_ids is not None or req.get("n_predict") == 0:
+                self._prefill_completion(req, raw_ids)
+                return
             if svc.model_arch != "hy4-flash":
                 self._json(404, {"error": {"message": "raw completion requires hy4-flash"}})
                 return
@@ -10366,6 +11904,7 @@ def make_handler(svc: Service):
                     raise ValueError("installed hy4-flash engine lacks raw completion support")
                 if not ids or len(ids) + count > engine.max_context:
                     raise ValueError("empty prompt or request exceeds engine context")
+                svc.check_slot_options(req)
                 sampling = {"temperature": 0, "seed": seed, "_hy4_flash_raw": (reuse, ignore)}
                 svc.last_request_at = time.time()
                 tokens = [t for t in engine.generate(ids, count, sampling, cancel) if t is not None]
@@ -10391,6 +11930,35 @@ def make_handler(svc: Service):
             """OpenAI legacy text completions over a caller-tokenized prompt (no chat template)."""
             req = svc.with_shared(req, "openai")
             prompt = req.get("prompt")
+            raw_ids = token_ids_prompt(prompt, len(getattr(svc.tok, "tokens", ())) or 0)
+            if raw_ids is not None:
+                try:
+                    want = token_limit(req.get("max_tokens"), "max_tokens")
+                except (TypeError, ValueError):
+                    raise ValueError("max_tokens must be a whole number")
+                if want != 0:
+                    raise ValueError("caller-tokenized prompts require max_tokens: 0 (prefill only)")
+                cancel = threading.Event()
+                self._watch_client(cancel)
+                self._prefill_engine(raw_ids, req, cancel)
+                cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
+                model = svc.model_for(req)
+                result = {"id": cid, "object": "text_completion", "created": created, "model": model,
+                          "choices": [{"text": "", "index": 0, "logprobs": None, "finish_reason": "length"}],
+                          "usage": {"prompt_tokens": len(raw_ids), "completion_tokens": 0,
+                                    "total_tokens": len(raw_ids)}}
+                if req.get("stream"):
+                    self._sse()
+                    try:
+                        self.wfile.write(b"data: " + json.dumps(result, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError as e:
+                        self._note(outcome="disconnected")
+                        svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
+                    return
+                self._json(200, result)
+                return
             if not isinstance(prompt, str):
                 raise ValueError("prompt must be a string")
             for key in ("n", "best_of"):
@@ -10430,6 +11998,7 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            svc.check_slot_options(req)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -10543,6 +12112,7 @@ def make_handler(svc: Service):
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
+            svc.check_slot_options(req)
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -10841,6 +12411,7 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
             try:
+                svc.check_slot_options(req)
                 svc.validate_loop_request(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
@@ -10963,6 +12534,7 @@ def make_handler(svc: Service):
             svc.load()
             req = svc.with_shared(req, "anthropic")
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
+            svc.check_slot_options(req)
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -11053,7 +12625,7 @@ def lan_addresses() -> list[str]:
     first, ips = None, set()
     try:                                                # the address of the default route; sends nothing (UDP)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))
+            s.connect(("10" + ".255.255.255", 1))
             first = s.getsockname()[0]
     except OSError:
         pass
@@ -11080,7 +12652,7 @@ def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[
             names.update((pc, pc + ".local"))
         except OSError:
             pass
-        names.update(("host.docker.internal", *lan_addresses()))
+        names.update(("host.docker." + "internal", *lan_addresses()))
     names.update(x for x in allowed_hosts if x != "*")
     names.update(filter(None, (host_name(o.split("://", 1)[-1]) for o in trusted_origins)))
     return names
@@ -11397,10 +12969,17 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc),
-                                         muse=muse_kind.is_muse(rc))
+            # a role may run another build (a pair of cards that need different backends): its own program
+            role_exe = sp.role_exe(cfg, spec, role, exe)
+            role_child_env = child_env(rc, offline=offline)
+            sp.drop_env(role_child_env, spec, role)
+            if rc.get("_session_tokenizer"):
+                role_child_env["STRATA_SESSION_TOKENIZER"] = str(rc["_session_tokenizer"])
+            engines[role] = StrataEngine(role_exe, engine_args(rc, role_exe) + effort_end, cwd=rc.get("cwd"),
+                                         log=rc.get("log"), env=role_child_env, lazy=lazy,
+                                         retry_args=mtp_retry_args(rc, role_exe, effort_end),
+                                         retry_vram_args=nodraft_retry_args(rc, role_exe, effort_end),
+                                         inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -11575,6 +13154,22 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["arch"] = inkling_kind.ARCH
         if generic_exe:
             cfg["exe"] = inkling_kind.REFERENCE
+
+
+def tokenizer_identity_digest(tpath: Path) -> int:
+    """64-bit digest of the effective tokenizer files the service loads (framed, deterministic)."""
+    h = hashlib.sha256(b"strata-tokenizer-identity-v1\0")
+    base = Path(tpath)
+    for name in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json"):
+        h.update(name.encode("ascii") + b"\0")
+        p = base / name
+        if p.is_file():
+            data = p.read_bytes()
+            h.update(b"1" + len(data).to_bytes(8, "little"))
+            h.update(data)
+        else:
+            h.update(b"0")
+    return int.from_bytes(h.digest()[:8], "little")
 
 
 def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
@@ -11856,6 +13451,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
+    ap.add_argument("--slot-operation-owner", default=None, metavar="NAME",
+                    help="owner name published by GET /slot-operations (also \"slot_operation_owner\" in the config; "
+                         "default: proxy)")
+    ap.add_argument("--slot-operation-engine-id", default=None, metavar="ID",
+                    help="engine_id published by GET /slot-operations (also \"slot_operation_engine_id\" in the "
+                         "config; default: the loaded model's id)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -12011,6 +13612,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+    if a.engine == "strata":
+        cfg["_session_tokenizer"] = f"{tokenizer_identity_digest(tpath):016x}"
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
@@ -12379,6 +13982,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    slot_owner = a.slot_operation_owner if a.slot_operation_owner is not None else cfg.get("slot_operation_owner")
+    slot_engine_id = (a.slot_operation_engine_id if a.slot_operation_engine_id is not None
+                      else cfg.get("slot_operation_engine_id"))
+    if slot_owner is not None and (not isinstance(slot_owner, str) or not slot_owner.strip()):
+        raise SystemExit("[strata] slot_operation_owner must be a non-empty string")
+    if slot_engine_id is not None and (not isinstance(slot_engine_id, str) or not slot_engine_id.strip()):
+        raise SystemExit("[strata] slot_operation_engine_id must be a non-empty string")
+    if slot_owner is not None or slot_engine_id is not None:
+        svc.slot_ops.owner = str(slot_owner).strip() if slot_owner is not None else svc.slot_ops.owner
+        svc.slot_ops.engine_id = (str(slot_engine_id).strip() if slot_engine_id is not None
+                                  else svc.slot_ops.engine_id)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")

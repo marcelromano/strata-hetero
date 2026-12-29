@@ -16,11 +16,17 @@ Opt-in, in the run config (nothing changes without it):
     shared_arena               true (default): one copy of the experts in RAM for both engines (Linux, a file in /dev/shm
                                when the experts fit there); false: each engine keeps its own copy; a path: that file
     prefill_args / decode_args extra engine arguments for one role (a bigger expert cache for the decode engine, say)
+    prefill_exe / decode_exe   the engine program of one role (default: the server's own `exe`); for a pair of cards
+                               that need different builds (one gfx906 build and one gfx1100 build, say)
+    prefill_env / decode_env   extra environment variables for one role, {"NAME": "value"}; they are added on top of
+                               the server's own environment (a value of null removes one)
 
 What must match between the two engines is what the session file checks (docs/SPLIT_SERVE.md): the model files, the engine
 version, the backend, --kv, --max-context, --kv-resident, --mtp-window, the rope settings and the arithmetic switches.  They
-start from one config, so they do.  Every failure on the way (a prefill engine that died, a refused file) is not an error
-for the client: the decode engine reads the prompt itself, as it would without the option.
+start from one config, so they do.  A role with its own `exe` (another build) is the exception: the session fingerprint of
+one build can differ from the other's, and `docs/SPLIT_SERVE.md` says which differences a hand-over tolerates.  Every
+failure on the way (a prefill engine that died, a refused file) is not an error for the client: the decode engine reads the
+prompt itself, as it would without the option.
 
 Honest limit of this first version: one request at a time (the Service's FIFO), one conversation resident on the decode
 engine (a restore replaces what it held), no parallel slots (--batch), no layer split in an engine, no pictures (a request
@@ -35,7 +41,8 @@ import threading
 import time
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
-KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
+KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args",
+              "prefill_exe", "decode_exe", "prefill_env", "decode_env"}
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
     "--layer-split": "an engine of the split runs on one card",
     "--split-device": "an engine of the split runs on one card",
@@ -90,6 +97,27 @@ def split_spec(cfg: dict) -> dict | None:
         if not isinstance(a, list) or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in a):
             raise SplitConfigError(f'"split_serve": "{k}" must be a list of engine arguments')
         out[k] = [str(x) for x in a]
+    for k in ("prefill_exe", "decode_exe"):
+        v = raw.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            raise SplitConfigError(f'"split_serve": "{k}" must be the name of an engine program, not {v!r}')
+        out[k] = v.strip() if isinstance(v, str) else None
+    for k in ("prefill_env", "decode_env"):
+        v = raw.get(k, {})
+        if not isinstance(v, dict):
+            raise SplitConfigError(f'"split_serve": "{k}" must be {{"NAME": "value"}}, not {v!r}')
+        env = {}
+        for name, value in v.items():
+            if not isinstance(name, str) or not name.strip() or "=" in name or "\0" in name:
+                raise SplitConfigError(f'"split_serve": "{k}" has an invalid variable name {name!r}')
+            if value is None:
+                env[name] = None                      # remove it from the engine's environment
+            elif isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                raise SplitConfigError(f'"split_serve": "{k}.{name}" must be a string (or null to remove it), '
+                                       f"not {value!r}")
+            else:
+                env[name] = str(value)
+        out[k] = env
     return out
 
 
@@ -117,7 +145,8 @@ def _suffixed(path, tag: str):
 
 
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
-    """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
+    """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments,
+    program and environment variables (``exe``/``env``, only when the role names them)."""
     import copy
     c = copy.deepcopy(cfg)
     c.pop("split_serve", None)
@@ -130,7 +159,41 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     extra = spec[f"{role}_args"]
     if extra:
         c["args"] = list(c["args"]) + extra
+    exe = spec.get(f"{role}_exe")
+    if exe:
+        c["exe"] = exe
+    env = spec.get(f"{role}_env") or {}
+    added = role_env(cfg.get("env"), env)
+    if added:
+        c["env"] = added
     return c
+
+
+def role_env(base: dict | None, extra: dict) -> dict:
+    """The additions of one role over the config's environment (a null value is a removal: see `drop_env`)."""
+    out = {str(k): str(v) for k, v in (base or {}).items()}
+    for name, value in extra.items():
+        if value is not None:
+            out[name] = value
+    return out
+
+
+def drop_env(env: dict, spec: dict, role: str) -> None:
+    """Apply the role's removals (a null value) to an engine environment, after it was built."""
+    for name, value in (spec.get(f"{role}_env") or {}).items():
+        if value is None:
+            env.pop(name, None)
+
+
+def role_exe(cfg: dict, spec: dict, role: str, server_exe: str) -> str:
+    """The engine program of one role: its own when the role names one, else the server's.
+
+    A relative name is resolved against the config's ``cwd`` (where the server starts the engine), as ``exe`` is.
+    """
+    exe = spec.get(f"{role}_exe") or server_exe
+    if os.path.isabs(exe):
+        return exe
+    return os.path.abspath(os.path.join(cfg.get("cwd") or ".", exe))
 
 
 def _arg_value(args: list, flag: str):

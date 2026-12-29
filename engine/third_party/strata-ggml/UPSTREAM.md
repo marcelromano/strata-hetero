@@ -7,8 +7,7 @@ build with -DSTRATA_OWN_CPU_QUANT=OFF. A release engine builds none of it. llama
 pin: 3cf03257f219afbe7334045ff7c6a06ac68c627d
 
 Upstream: https://github.com/ggml-org/llama.cpp (the `ggml/` folder at that commit; Sun Sep 20 2026). Licence: MIT, Copyright (c) 2023-2026
-The ggml authors, in `LICENSE` beside this file (a copy of llama.cpp's `LICENSE`). The same pin is in `third_party/ggml/VERSION.txt`, which
-`tools/check_vendored.py` compares with this file.
+The ggml authors, in `LICENSE` beside this file (a copy of llama.cpp's `LICENSE`). The same pin is recorded in `third_party/ggml/VERSION.txt`.
 
 The tree keeps llama.cpp's layout (`ggml/include`, `ggml/src/...`), so `third_party/strata-ggml` can stand in for a llama.cpp checkout:
 the CMake files take `${root}/ggml` and nothing else. `-DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout>` (tests only) builds the oracle from such a checkout instead of this
@@ -42,9 +41,7 @@ folder (a test-oracle option).
 ## Updating
 
 There is no routine update: the pin is the commit the packs, the oracle tests and the release builds were verified against. A move to a newer
-llama.cpp is a project of its own (re-run the identity gates of own-stack phase 1A). To add a file, copy it from the pin, list it here with
-`python tools/check_vendored.py` (it names every unlisted file), and describe any edit above. `tools/check_vendored.py --upstream <llama.cpp at the pin>`
-also verifies the upstream hashes.
+llama.cpp is a project of its own (re-run the identity gates of own-stack phase 1A). To add a file, copy it from the pin, list its upstream and local hashes here, and describe any edit above.
 
 ## Manifest
 

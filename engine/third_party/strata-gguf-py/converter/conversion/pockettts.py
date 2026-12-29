@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 from .base import ModelBase, MmprojModel, SentencePieceTokenTypes, TextModel, gguf, logger
 
 # Pocket TTS is a CALM: the backbone conditions a flow-matching decoder that generates one
-# continuous 32-d latent per frame. There is no codebook in this model.
+# sequential 32-d latent per frame. There is no codebook in this model.
 # The checkpoint ships no config.json, hparams come from _load_hparams() below.
 #
 # Tricks being used to support this model via existing llama.cpp code paths:

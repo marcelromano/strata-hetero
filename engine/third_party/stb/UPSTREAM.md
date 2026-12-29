@@ -11,8 +11,7 @@ and `third_party/strata-gguf-py`). It is stb_image **v2.30** by Sean Barrett (ht
 public domain, your choice; the licence text is at the end of `stb_image.h` (kept, unchanged) and in `LICENSE`. There are no Strata edits: `stb_image.h`
 is byte-identical to the upstream file (LF line ends).
 
-`python tools/check_vendored.py` verifies the list below (with `--upstream <llama.cpp tree at the pin>` it also compares the hash with the upstream file,
-`stb_image.h` being `vendor/stb/stb_image.h`).
+The manifest below records the upstream file and its SHA-256 at this pin (`vendor/stb/stb_image.h`).
 
 <!-- vendored-files:begin -->
 ```

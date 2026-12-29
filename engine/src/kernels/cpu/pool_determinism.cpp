@@ -2,7 +2,10 @@
 // native_gu_rows / native_down_rows (Default and WindowInvariant) give the same bits however many times, in whatever thread count, with whatever row split, and
 // whatever the output and activation buffers held before.
 //
-//   pool_determinism [--reps N] [--seed S] [--type G,D]
+//   pool_determinism [--reps N] [--seed S] [--type G,D] [--shard I/N]
+//
+// --shard I/N runs the I-th (0-based) of N slices of the format-pair list, for the ctest entries that let the pairs run in
+// parallel: every pair runs in exactly one slice, with the same reps, the same seed and the same checks.
 //
 // For every (gate/up, down) format pair the pool accepts (native_fmt) and nt = 1..8 tokens it checks
 //   1. the activation quantizers write every byte they own: a destination pre-filled with 0x00 and one with 0xFF end up equal (an uninitialised byte, such as a
@@ -236,17 +239,25 @@ int main(int argc, char** argv) {
     int reps = 40;
     uint64_t seed = 99;
     int only_g = -1, only_d = -1;
+    int shard = 0, shards = 1;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--reps") && i + 1 < argc) reps = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint64_t) std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--type") && i + 1 < argc) std::sscanf(argv[++i], "%d,%d", &only_g, &only_d);
+        else if (!std::strcmp(argv[i], "--shard") && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%d/%d", &shard, &shards) != 2 || shards < 1 || shard < 0 || shard >= shards) {
+                std::fprintf(stderr, "pool_determinism: --shard wants I/N with 0 <= I < N\n");
+                return 2;
+            }
+        }
     }
     static const int kGu[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 40, 42};
     static const int kDn[] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 20, 21, 23, 40, 42};
-    int pairs = 0;
+    int pairs = 0, seen = 0;
     for (int g : kGu)
         for (int d : kDn) {
             if (only_g >= 0 && (g != only_g || d != only_d)) continue;
+            if (seen++ % shards != shard) continue;   // this slice of the pair list
             const long before = g_checks;
             test_pair(g, d, reps, seed);
             if (g_checks != before) ++pairs;

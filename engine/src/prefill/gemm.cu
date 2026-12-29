@@ -5,6 +5,7 @@
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
+#include "strata/prefill/mi50_dense_f16_select.hpp"   // STRATA_MI50_DENSE_F16 opt-in rule (pure)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #if defined(STRATA_HALO_Q4_BUILD)
@@ -16,7 +17,7 @@
 #include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
-#ifdef STRATA_USE_HIP
+#if defined(STRATA_USE_HIP) || defined(STRATA_WMMA_GFX11)
 #include "wmma_gemm.h"
 #endif
 
@@ -33,6 +34,9 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/prefill/dense_fp4_tc.hpp"
+#endif
+#if !defined(__HIPCC__)
+#include "thin_gemm.cuh"
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #ifdef STRATA_RTX30_CUDA
@@ -63,6 +67,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+#include <map>
+#include <mutex>
+#endif
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
@@ -99,6 +108,24 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
+
+// STRATA_MI50_DENSE_F16=1 (default OFF): opt-in Foperation6-in/Foperation6-out dense GEMM path on gfx906/MI50 only.
+// The switch is checked per call; the architecture decision is cached per device (a process may see
+// several cards).  Every other device (gfx1100 etc.) and every CUDA build keeps the old route.
+bool mi50_dense_f16_device_on() {
+    if (!strata::prefill::mi50_dense_f16::flag_on(std::getenv("STRATA_MI50_DENSE_F16"))) return false;
+    constexpr int kMaxDev = 64;
+    static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
+    if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
+    hipDeviceProp_t p{};
+    const bool on = hipGetDeviceProperties(&p, dev) == hipSuccess &&
+                    strata::prefill::mi50_dense_f16::arch_supported(p.gcnArchName);
+    if (!on) (void) hipGetLastError();
+    cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
+    return on;
+}
 #endif
 
 namespace strata::prefill {
@@ -336,16 +363,21 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
 }
 // Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
 // Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
-// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
+// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.  The Foperation6
+// inputs are read as two bytes through unsigned char (valid representation access), never through an aliasing
+// __half* lvalue over the float buffer.
 // STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
 __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
-    const __half* h = reinterpret_cast<const __half*>(y);
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(y);
     const int64_t nb = (n + blockDim.x - 1) / blockDim.x;
     for (int64_t b = nb - 1; b >= 0; --b) {
         const int64_t c = b * blockDim.x + threadIdx.x;
-        const float v = c < n ? __half2float(h[c]) : 0.0f;
+        const uint16_t half_bits = c < n
+            ? (uint16_t) ((uint16_t) bytes[2 * c] | ((uint16_t) bytes[2 * c + 1] << 8))
+            : (uint16_t) 0;
+        const float v = c < n ? __half2float(__ushort_as_half(half_bits)) : 0.0f;
         if (count_nonfinite && c < n && !isfinite(v)) atomicAdd(&g_f16_nonfinite, 1ull);
         if (c < n && g_f16_range_on_g) f16_range_note_g(1, v);
         __syncthreads();
@@ -1685,11 +1717,28 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if !defined(__HIPCC__)
+// STRATA_PF_THIN_GEMM=1 (opt-in, default off): Basalt's thin_kernel for narrow BF16/F16 products.
+// Ampere sm_80+ has cp.async and mma.m16n8k16; every other card, shape or flag value keeps cuBLAS untouched.
+inline bool thin_takes(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, int64_t ldx, float beta) {
+    return strata::prefill::thin_gemm::enabled() && current_cc() >= 80 && ldx == 0 &&
+           strata::prefill::thin_gemm::fits(X, W, N, K, beta);
+}
+#endif
+
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
+#if !defined(__HIPCC__)
+    if (!x_f16 && thin_takes(X, W, N, K, ldx, beta)) {
+        strata::prefill::thin_gemm::Seg s{W, Y, (int) N, ldy};
+        strata::prefill::thin_gemm::report_launch_once("thin_kernel");
+        strata::prefill::thin_cuda::thin_launch(false, X, &s, 1, T, K, beta, (cudaStream_t) stream_);
+        return;
+    }
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
@@ -1850,12 +1899,120 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (!x_f16 && N >= 8192 && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM_BF16", true) &&
         r9700_gemm::try_launch<true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
+    // On MI50 (gfx906), hipBLAS/rocBLAS lacks BF16 GemmEx (status 6); widen BF16->FP32 and use SGEMM.
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    {
+        auto bf16_widen = [](const uint16_t* src, float* dst, int64_t n, hipStream_t st) {
+            struct K {
+                static __global__ void run(const uint16_t* in, float* out, int64_t cnt) {
+                    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+                    if (i < cnt) out[i] = __uint_as_float((unsigned) in[i] << 16);
+                }
+            };
+            if (n > 0) K::run<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(src, dst, n);
+        };
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+            std::strncmp(prop.gcnArchName, "gfx906", 6) == 0) {
+            const int64_t xld = ldx ? ldx : K;
+            // One buffer pair per device, reused only while holding the mutex across the whole call;
+            // hipStreamSynchronize before releasing the lock guarantees the GPU is done with the scratch
+            // before another thread/stream reuses or grows it. VRAM stays bounded to one pair per GPU and
+            // switching devices keeps each device's allocation (freed only on growth, on the owning device).
+            struct Buf {
+                float* wf = nullptr;
+                size_t wf_cap = 0;
+                float* xf = nullptr;
+                size_t xf_cap = 0;
+            };
+            static std::mutex mu;
+            static std::map<int, Buf> bufs;
+            const hipStream_t st = (hipStream_t) stream_;
+            const size_t w_need = (size_t) N * (size_t) K;
+            const size_t x_need = (size_t) T * (size_t) K;
+            std::lock_guard<std::mutex> lock(mu);
+            Buf& b = bufs[dev];
+            hipError_t err = hipSuccess;
+            auto sync_or_die = [&](const char* what) {
+                err = hipStreamSynchronize(st);
+                if (err != hipSuccess) {
+                    std::fprintf(stderr, "prefill gemm: gfx906 %s: hipStreamSynchronize failed: %s\n",
+                                 what, hipGetErrorString(err));
+                    std::exit(1);
+                }
+            };
+            auto grow = [&](float*& ptr, size_t& cap, size_t need, const char* what) {
+                if (need <= cap) return;
+                if (ptr) {
+                    sync_or_die(what);
+                    err = hipFree(ptr);
+                    if (err != hipSuccess) {
+                        std::fprintf(stderr, "prefill gemm: gfx906 %s: hipFree failed: %s\n",
+                                     what, hipGetErrorString(err));
+                        std::exit(1);
+                    }
+                    ptr = nullptr;
+                    cap = 0;
+                }
+                const size_t alloc = need > 0 ? need : 1;
+                float* p = nullptr;
+                err = hipMalloc(&p, alloc * sizeof(float));
+                if (err != hipSuccess) {
+                    // gfx906 has no BF16 GemmEx to fall back to; fail loudly with the allocation error.
+                    std::fprintf(stderr, "prefill gemm: no GPU memory for the gfx906 BF16->FP32 SGEMM buffers "
+                                         "(weight %lld x %lld, activations %lld x %lld, %s): %s; free VRAM on "
+                                         "this card: raise --vram-reserve-mib, lower --max-context or --kv-resident\n",
+                                 (long long) N, (long long) K, (long long) T, (long long) K, what,
+                                 hipGetErrorString(err));
+                    std::exit(1);
+                }
+                ptr = p;
+                cap = alloc;
+            };
+            grow(b.wf, b.wf_cap, w_need, "weight");
+            grow(b.xf, b.xf_cap, x_need, "activation");
+            bf16_widen(W, b.wf, N * K, st);
+            if (xld == K) {
+                bf16_widen(X, b.xf, T * K, st);
+            } else {
+                for (int64_t t = 0; t < T; ++t)
+                    bf16_widen(X + t * xld, b.xf + t * K, K, st);
+            }
+            ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K,
+                           &alpha, b.wf, (int) K, b.xf, (int) K, &beta, Y, (int) ldy),
+               "cublasSgemm (bf16 on gfx906)");
+            sync_or_die("BF16->FP32 SGEMM");
+            return;
+        }
+    }
+#endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+}
+
+void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K) {
+    if (T <= 0 || n <= 0 || K <= 0) return;
+#if !defined(__HIPCC__)
+    if (strata::prefill::thin_gemm::enabled() && current_cc() >= 80 && n <= strata::prefill::thin_gemm::kMaxSegs) {
+        strata::prefill::thin_gemm::Seg s[strata::prefill::thin_gemm::kMaxSegs];
+        bool sizes_ok = true;
+        for (int i = 0; i < n; ++i) {
+            s[i] = {segs[i].W, segs[i].Y, (int) segs[i].N, segs[i].ldy > 0 ? segs[i].ldy : segs[i].N};
+            if (segs[i].N <= 0 || segs[i].N > strata::prefill::thin_gemm::kMaxN) sizes_ok = false;
+        }
+        if (sizes_ok && strata::prefill::thin_gemm::multi_fits(X, s, n, K)) {
+            strata::prefill::thin_gemm::report_launch_once("bf16_multi");
+            strata::prefill::thin_cuda::thin_launch(false, X, s, n, T, K, 0.0f, (cudaStream_t) stream_);
+            return;
+        }
+    }
+#endif
+    for (int i = 0; i < n; ++i) bf16(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);
 }
 
 bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
@@ -1922,10 +2079,18 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
                     float beta, bool from_native) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if !defined(__HIPCC__)
+    if (!from_native && thin_takes(X, W, N, K, 0, beta)) {
+        strata::prefill::thin_gemm::Seg s{W, Y, (int) N, ldy};
+        strata::prefill::thin_gemm::report_launch_once("thin_kernel");
+        strata::prefill::thin_cuda::thin_launch(true, X, &s, 1, T, K, beta, (cudaStream_t) stream_);
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
-#ifdef STRATA_USE_HIP
+#if defined(STRATA_USE_HIP) || defined(STRATA_WMMA_GFX11)
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
@@ -1938,6 +2103,20 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
 #endif
 #if defined(__HIPCC__)
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
+    // STRATA_MI50_DENSE_F16=1 (default OFF, runtime gfx906 only): run the dense Foperation6 GEMM as Foperation6 in /
+    // Foperation6 out and widen the rows in place, replacing the default hipBLAS FP32-output route on the MI50.
+    // Any unsupported shape, beta != 0 or unaligned pointer falls through to the existing path below.
+    if (beta == 0.0f && mi50_dense_f16_device_on() &&
+        strata::prefill::mi50_dense_f16::shape_ok(T, N, K, ldy) &&
+        (((uintptr_t) X | (uintptr_t) W | (uintptr_t) Y) & 15u) == 0) {
+        static std::atomic<bool> mi50_logged{false};
+        if (!mi50_logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "prefill gemm: MI50 dense F16 path active on gfx906 "
+                                 "(STRATA_MI50_DENSE_F16=1; Foperation6 in/out, widened in place)\n");
+        }
+        f16_inplace(X, W, Y, T, N, K, ldy);
+        return;
+    }
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -2203,7 +2382,7 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
-#ifdef STRATA_USE_HIP
+#if defined(STRATA_USE_HIP) || defined(STRATA_WMMA_GFX11)
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
@@ -2222,7 +2401,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
     if (ldx > 0 && ldx != K) {
-#ifdef STRATA_USE_HIP
+#if defined(STRATA_USE_HIP) || defined(STRATA_WMMA_GFX11)
         // X arrived padded but the weight cannot be (an i-quant without a strided dequant, or the scratch is too
         // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits
         const int64_t rows = scratch_elems_ / K;

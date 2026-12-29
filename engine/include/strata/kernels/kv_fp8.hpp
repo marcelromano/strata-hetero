@@ -26,13 +26,20 @@
 #else
 #define STRATA_KVF8_MEMCPY std::memcpy
 #endif
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>   // __host__/__device__ when this header comes first in a HIP TU
+#define STRATA_KVF8_HD __host__ __device__ inline __attribute__((always_inline))
+#elif defined(__CUDACC__)
 #define STRATA_KVF8_HD __host__ __device__ __forceinline__
 #else
 #define STRATA_KVF8_HD inline
 #endif
 
 namespace strata::kernels {
+
+using std::uint8_t;
+using std::uint16_t;
+using std::uint32_t;
 
 #if defined(STRATA_KV_FP8)
 inline constexpr bool kKvFp8Built = true;

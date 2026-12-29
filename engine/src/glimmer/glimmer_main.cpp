@@ -3,6 +3,7 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
+#include "strata/core/dflash2_glimmer_plan.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -333,7 +334,7 @@ struct ServeBatchSlot {
     std::chrono::steady_clock::time_point start_tp{};
 };
 
-int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, int draft_k) {
     const auto& cfg = engine.config();
     const auto& ri = engine.runtime_info();
     const int n_slots = std::max(1, engine.batch_slots());
@@ -833,6 +834,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             const double decode_ms = stats.decode_s * 1000.0;
             emit_done8(produced, r.ids.size(), prompt_ms, decode_ms, finish,
                        stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+            if (strata::core::dflash2_glimmer::telemetry_enabled(
+                    std::getenv(strata::core::dflash2_glimmer::kFlagName),
+                    engine.runtime_info().dflash_loaded, draft_k)) {
+                std::fprintf(stderr, "strata-glimmer: %s\n",
+                             strata::core::dflash2_glimmer::format_acceptance(
+                                 stats.drafts_accepted, stats.drafts_offered).c_str());
+            }
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {
@@ -1341,6 +1349,10 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+              << (strata::core::dflash2_glimmer::flag_on(
+                          std::getenv(strata::core::dflash2_glimmer::kFlagName))
+                      ? "                 [--suffix-draft N]\n"
+                      : "")
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
@@ -1376,6 +1388,8 @@ int main(int argc, char** argv) {
         std::string ids_arg;
         SampleOptions cli_opts;
         std::vector<std::string> unknown_args;
+        const char* const dflash2_glimmer_flag =
+            std::getenv(strata::core::dflash2_glimmer::kFlagName);
 
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
@@ -1473,9 +1487,20 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --suffix value: " << v << " (expected auto, 0, or 1)\n";
                     return 2;
                 }
+            } else if (a == "--suffix-draft" && i + 1 < argc &&
+                       strata::core::dflash2_glimmer::suffix_draft_option_enabled(
+                           dflash2_glimmer_flag)) {
+                const std::string v = argv[++i];
+                int n = 0;
+                if (!parse_strict_int(v, n) || n < 0) {
+                    std::cerr << "Invalid --suffix-draft value: " << v << " (expected a non-negative integer)\n";
+                    return 2;
+                }
+                strata::core::dflash2_glimmer::apply_suffix_draft_option(
+                    dflash2_glimmer_flag, n, opts.suffix_mode);
             } else if (a == "--draft-k" && i + 1 < argc) {
                 const int dk = std::stoi(argv[++i]);
-                if (dk != 4 && dk != 7 && dk != 8 && dk != 15) {
+                if (!strata::core::dflash2_glimmer::draft_k_valid(dk)) {
                     std::cerr << "Invalid --draft-k value: " << dk << " (expected 4, 7, 8, or 15)\n";
                     return 2;
                 }
@@ -1580,7 +1605,7 @@ int main(int argc, char** argv) {
         }
 
         if (serve_line_proto) {
-            return run_serve_line_proto(engine, opts.max_context, opts.gpus);
+            return run_serve_line_proto(engine, opts.max_context, opts.gpus, opts.draft_offer_k);
         }
 
         if (serve_stdio) {
@@ -1688,9 +1713,18 @@ int main(int argc, char** argv) {
                                                  : seed_prompts.front();
         RunStats stats;
         auto gen = engine.generate(cli_ids, max_tokens, cli_opts, false, stats);
-        std::printf("prompt=%d generated=%d pp_s=%.4f decode_s=%.4f tok_s=%.2f wall_s=%.4f\nids:",
+        const bool show_acc = strata::core::dflash2_glimmer::telemetry_enabled(
+            std::getenv(strata::core::dflash2_glimmer::kFlagName),
+            engine.runtime_info().dflash_loaded, opts.draft_offer_k);
+        std::printf("prompt=%d generated=%d pp_s=%.4f decode_s=%.4f tok_s=%.2f wall_s=%.4f",
                     stats.prompt_tokens, stats.generated_tokens, stats.pp_s, stats.decode_s,
                     stats.tok_s, stats.wall_s);
+        if (show_acc) {
+            std::printf(" %s",
+                        strata::core::dflash2_glimmer::format_acceptance(
+                            stats.drafts_accepted, stats.drafts_offered).c_str());
+        }
+        std::printf("\nids:");
         for (int32_t id : gen) std::printf(" %d", id);
         std::printf("\n");
         return 0;

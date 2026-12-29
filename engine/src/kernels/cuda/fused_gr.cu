@@ -2150,7 +2150,9 @@ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
 __device__ __forceinline__ float xor8(float v) {
 #pragma unroll
 #if defined(__HIPCC__)
-    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    // default width = the target's physical wave (64 on gfx906, 32 on gfx1100): the masks 4, 2, 1 stay inside the
+    // 8-lane groups of gr_up_fast_kernel on either wave, so the sums are the same
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o);
 #else
     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
 #endif
@@ -2249,6 +2251,7 @@ static_assert(D % GS_SL == 0 && GS_SL == 64 * 8 * 4, "a lane takes 4 chunks of 8
 // graph capture
 __device__ float g_gr_part[GS_S * kFusedGrMaxT * GS_ROWS];
 __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx906__)
     float* part = g_gr_part;
     extern __shared__ __align__(16) float tile[];   // [T][GS_SL]
     const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
@@ -2286,9 +2289,13 @@ __global__ void __launch_bounds__(GS_WAVES * 64) gr_down_split_kernel(GrMulti m)
         if (k >= T) break;
         float v = acc[k];
 #pragma unroll
-        for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
+        for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off);
         if (lane == 0) part[((size_t) sl * kFusedGrMaxT + k) * GS_ROWS + (inject_block ? LR + row : row)] = v;
     }
+#else
+    // the gfx1100 code object (wave32) never launches this 64-lane kernel: STRATA_GR_SPLIT is gfx906-only (gr_split_ok())
+    (void) m;
+#endif
 }
 __global__ void gr_down_finish_kernel(GrMulti m) {
     const float* part = g_gr_part;
@@ -6017,6 +6024,21 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+#if defined(STRATA_HIP_GFX906)
+// STRATA_GR_SPLIT (gr_down_split_kernel, a 64-lane wavefront layout) is gfx906's: the gfx1100 code object of the
+// fat build refuses it instead of running a 64-lane kernel with the wrong lane mapping.
+static bool gr_split_ok() {
+    static int ok[64] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx906") && p.warpSize == 64) ? 1 : -1;
+    }
+    return ok[dev] > 0;
+}
+#endif
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
 // read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
@@ -6690,6 +6712,10 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // fused_gr_read, so the multi-token read is then no longer bitwise equal to T single-token calls (gr_parity's
     // contract); off by default for that reason.
     static const bool split_on = std::getenv("STRATA_GR_SPLIT") && std::string(std::getenv("STRATA_GR_SPLIT")) == "1";
+    if (split_on && !gr_split_ok()) {
+        std::fprintf(stderr, "fused_gr: STRATA_GR_SPLIT=1 needs a wave64 gfx906 card: this device is not one (off)\n");
+        std::exit(1);
+    }
     if (split_on && a[0].s_down == nullptr) {   // its K-split down reads bf16 rows (not STRATA_HC_REQ8)
         const bool fast = gr_fast();
         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);

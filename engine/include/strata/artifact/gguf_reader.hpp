@@ -18,7 +18,7 @@
 // already established independently (1,223 / 1 tensors; 202 Q2_0 in shard 1). Agreement with those
 // numbers is the test.
 //
-// Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
+// Build with the engine CMake project.  Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <cmath>
 #include <cstdint>

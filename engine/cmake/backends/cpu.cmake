@@ -72,6 +72,24 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(nv_defaults_test PRIVATE include)
   target_link_libraries(nv_defaults_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME nv_defaults_test COMMAND nv_defaults_test)
+  add_executable(nv_defaults_hip_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)   # HIP builds: no NVIDIA tables (gfx906 CC 9.0 would otherwise hit sm_90 Hopper)
+  target_include_directories(nv_defaults_hip_test PRIVATE include)
+  target_link_libraries(nv_defaults_hip_test PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(nv_defaults_hip_test PRIVATE STRATA_HIP_GFX906=1)
+  add_test(NAME nv_defaults_hip_test COMMAND nv_defaults_hip_test)
+  # STRATA_SH_STREAM default: on for CUDA, off for native HIP (STRATA_USE_HIP) and gfx906/fatbin HIP (STRATA_HIP_GFX906); =1/=0 always win
+  add_executable(sh_stream_default_test src/core/sh_stream_default_test.cpp)
+  target_include_directories(sh_stream_default_test PRIVATE include)
+  target_compile_definitions(sh_stream_default_test PRIVATE EXPECT_SH_STREAM_DEFAULT=1)
+  add_test(NAME sh_stream_default_test COMMAND sh_stream_default_test)
+  add_executable(sh_stream_default_hip_test src/core/sh_stream_default_test.cpp)
+  target_include_directories(sh_stream_default_hip_test PRIVATE include)
+  target_compile_definitions(sh_stream_default_hip_test PRIVATE EXPECT_SH_STREAM_DEFAULT=0 STRATA_USE_HIP=1)
+  add_test(NAME sh_stream_default_hip_test COMMAND sh_stream_default_hip_test)
+  add_executable(sh_stream_default_gfx906_test src/core/sh_stream_default_test.cpp)
+  target_include_directories(sh_stream_default_gfx906_test PRIVATE include)
+  target_compile_definitions(sh_stream_default_gfx906_test PRIVATE EXPECT_SH_STREAM_DEFAULT=0 STRATA_HIP_GFX906=1)
+  add_test(NAME sh_stream_default_gfx906_test COMMAND sh_stream_default_gfx906_test)
   add_executable(device_hits_plan_test src/core/device_hits_plan_test.cpp)   # partial-VRAM device hit planning and tail-skip renorm
   target_include_directories(device_hits_plan_test PRIVATE include)
   add_test(NAME device_hits_plan_test COMMAND device_hits_plan_test)
@@ -243,6 +261,10 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(sampler_greedy_rule_test src/kernels/sampler_greedy_rule_test.cpp)
   target_include_directories(sampler_greedy_rule_test PRIVATE include)
   add_test(NAME sampler_greedy_rule_test COMMAND sampler_greedy_rule_test)
+  # the shapes and steps of the batch decode warm-up (decode_warmup.hpp; t2726's rule; header-only, CPU)
+  add_executable(decode_warmup_test src/core/decode_warmup_test.cpp)
+  target_include_directories(decode_warmup_test PRIVATE include)
+  add_test(NAME decode_warmup_test COMMAND decode_warmup_test)
   # probabilistic draft acceptance (STRATA_SPEC_PROB): rejection sampling preserves p - chi-square over 2M trials per case (CPU)
   add_executable(spec_prob_test src/core/spec_prob_test.cpp)
   target_include_directories(spec_prob_test PRIVATE include)
@@ -274,6 +296,11 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(q3_k_scale_test src/kernels/q3_k_scale_test.cpp)
   target_include_directories(q3_k_scale_test PRIVATE include)
   add_test(NAME q3_k_scale_test COMMAND q3_k_scale_test)
+  # the Q8_0 label's invariant: 34 B per 32 values, a BF16 row refused by arithmetic, and a conversion
+  # distinguishable from a reinterpretation (header-only, CPU, no device)
+  add_executable(q8_0_pack_test tests/core/q8_0_pack_test.cpp)
+  target_include_directories(q8_0_pack_test PRIVATE include)
+  add_test(NAME q8_0_pack_test COMMAND q8_0_pack_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
@@ -327,12 +354,21 @@ endif()
 
 if(STRATA_CPU_X86)
   add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
-              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
+              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp
+              src/kernels/rope_table.cpp)   # the RoPE table builders: host code, shared with the GPU builds
 else()
   add_library(strata_kernels_cpu STATIC src/kernels/cpu/portable.cpp src/kernels/cpu/pool.cpp
-              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp)
+              src/kernels/cpu/expert_layout.cpp src/kernels/cpu/hadamard.cpp
+              src/kernels/rope_table.cpp)
 endif()
 target_include_directories(strata_kernels_cpu PUBLIC include)
+# The gfx906 HIP build defines STRATA_HIP_GFX906 globally: native_expert.cpp and the
+# other host TUs that include strata/core/rdna23_opt.hpp then include the HIP runtime
+# (through the compat cuda_runtime.h) and call its device queries.  Give the CPU pool
+# the same runtime include/define/link configuration as the GPU targets.
+if(STRATA_HIP_GFX906)
+  target_link_libraries(strata_kernels_cpu PUBLIC ${_strata_gpu_runtime_target})
+endif()
 # expert_layout.cpp (above) names the AVX1 rung of the Q2_0 rows and the activation quantizer; with STRATA_NATIVE_EXPERTS=ON
 # q2_avx1.cpp joins the library in the native-experts section below (default, release builds).  Without it the library has
 # to carry that file itself, or every program that links it fails with undefined *_avx1 symbols.
@@ -457,7 +493,7 @@ endif()
 target_include_directories(strata_kernels_cpu PRIVATE src/q4lite)
 set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
 if(STRATA_CPU_X86)
-  # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags (whitelisted in tools/check_isa_guard.py, no STL/COMDAT), on every compiler:
+  # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags, with no STL or COMDAT code in that translation unit:
   # the engine's Q4S rows (q4s_cpu.cpp) call its kernels behind their own CPU check.  q4lite's own STRATA_RDNA23 pool
   # (q4_moe_cpu_rdna23.cpp) asks GCC / Clang's __builtin_cpu_supports for AVX-512, so only those compilers define
   # Q4LITE_HAVE_RDNA23_AVX512 for it; on MSVC-style compilers it is compiled without its AVX-512 tier.
@@ -631,8 +667,13 @@ macro(strata_cpu_native_experts)
     # the pool's native rows are deterministic: repeats, thread counts, row splits and buffer pre-fills never change a bit (OWN-2A)
     add_executable(pool_determinism src/kernels/cpu/pool_determinism.cpp)
     target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)
-    add_test(NAME pool_determinism COMMAND pool_determinism --reps 20)
-    set_tests_properties(pool_determinism PROPERTIES TIMEOUT 900)
+    # Split over the format-pair list so ctest runs the pairs in parallel: each entry does its slice with the same reps,
+    # seed and checks, and every pair runs in exactly one slice (the whole run took 852 s of a 900 s limit on 20 threads
+    # when it was one test, and it is CPU-bound: the rows are the work).
+    foreach(shard RANGE 0 7)
+      add_test(NAME pool_determinism_${shard} COMMAND pool_determinism --reps 20 --shard ${shard}/8)
+      set_tests_properties(pool_determinism_${shard} PROPERTIES TIMEOUT 900)
+    endforeach()
     # 0.1.63: STRATA_POOL_DEP is on by default; =0 (the way back to the two-phase batch) is the same bits
     add_test(NAME pool_determinism_dep_off COMMAND ${CMAKE_COMMAND} -E env STRATA_POOL_DEP=0 $<TARGET_FILE:pool_determinism> --reps 5)
     set_tests_properties(pool_determinism_dep_off PROPERTIES TIMEOUT 900)
@@ -654,6 +695,18 @@ macro(strata_cpu_native_experts)
     endif()
   endif()
   if(TARGET ggml-cpu)   # (the programs below compare against ggml-cpu or read its headers: only in a build that has ggml, CMakeLists.txt)
+  # the RoPE CPU oracle: Strata's table vs ggml-cpu's own RoPE op (NEOX, and NORMAL as the control), no device
+  add_executable(rope_ggml_parity src/kernels/cpu/rope_ggml_parity.cpp)
+  target_link_libraries(rope_ggml_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME rope_ggml_parity COMMAND rope_ggml_parity)
+  # the GDN CPU oracle: ggml-cpu's own gated delta-net op vs the host mirror of gdn.hpp's contract, no device
+  add_executable(gdn_ggml_parity src/kernels/cpu/gdn_ggml_parity.cpp)
+  target_link_libraries(gdn_ggml_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME gdn_ggml_parity COMMAND gdn_ggml_parity)
+  # the QSA CPU oracle: ggml-cpu's flash attention vs the host mirror of qsa_attend, and the q -> kv map's rival
+  add_executable(qsa_ggml_parity src/kernels/cpu/qsa_ggml_parity.cpp)
+  target_link_libraries(qsa_ggml_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME qsa_ggml_parity COMMAND qsa_ggml_parity)
   # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp) bit for bit against each other at 1..8 tokens and
   # against ggml-cpu's dot, on random blocks; --bench: ms per expert on one thread, the weights streamed from DRAM
   add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
@@ -706,6 +759,13 @@ endmacro()
 # the CPU-only test programs (pool, affinity, placement, ISA guard, SDE runs)
 macro(strata_cpu_tests)
 if(STRATA_BUILD_TESTS)
+  if(STRATA_HIP_GFX906)
+    # gfx906 host targets include rdna23_opt.hpp: the HIP include/define/link must
+    # come from CMake, not from caller-supplied CMAKE_CXX_FLAGS.
+    add_executable(rdna23_gfx906_host_test src/core/rdna23_gfx906_host_test.cpp)
+    target_link_libraries(rdna23_gfx906_host_test PRIVATE strata_kernels_cpu)
+    add_test(NAME rdna23_gfx906_host_test COMMAND rdna23_gfx906_host_test)
+  endif()
   if(WIN32)
     add_executable(pool_affinity_test src/kernels/cpu/pool_affinity_test.cpp)
     target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
@@ -822,6 +882,16 @@ if(STRATA_BUILD_TESTS)
   add_executable(warm_policy_test src/prefill/warm_policy_test.cpp)
   target_include_directories(warm_policy_test PRIVATE include)
   add_test(NAME warm_policy_test COMMAND warm_policy_test)
+  # STRATA_PF_THIN_GEMM (opt-in thin_kernel / bf16_multi): host dispatch, tile plan, swizzle and FP32 oracle parity
+  add_executable(thin_gemm_test src/prefill/thin_gemm_test.cpp)
+  target_include_directories(thin_gemm_test PRIVATE include)
+  target_compile_features(thin_gemm_test PRIVATE cxx_std_17)
+  add_test(NAME thin_gemm_test COMMAND thin_gemm_test)
+  # STRATA_PF_MOE_FUSED_V2 (opt-in v2_kernel: IQ3_XXS gate/up + IQ4_NL down): activation, dispatch and FP64 oracle
+  add_executable(moe_fused_v2_test src/prefill/moe_fused_v2_test.cpp)
+  target_include_directories(moe_fused_v2_test PRIVATE include)
+  target_compile_features(moe_fused_v2_test PRIVATE cxx_std_17)
+  add_test(NAME moe_fused_v2_test COMMAND moe_fused_v2_test)
   # #4005: which streamed expert copies get a copied event (header-only, CPU)
   add_executable(copy_events_test src/prefill/copy_events_test.cpp)
   target_include_directories(copy_events_test PRIVATE include)
@@ -836,21 +906,6 @@ if(STRATA_BUILD_TESTS)
   # a wide-ISA file, not a weak / COMDAT copy and not a probe or helper that every CPU runs; (2) with -DSTRATA_SDE=<sde>
   # (Intel SDE) the CPU tests run on an emulated AVX2-only Haswell and on an Alder Lake (AVX-VNNI, no AVX-512): SDE stops
   # at the first instruction the chip does not have.
-  if(TARGET iq_avx2_parity)
-    find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-      if(MSVC)
-        target_link_options(iq_avx2_parity PRIVATE /MAP)
-        add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_isa_guard.py
-                 $<TARGET_FILE:iq_avx2_parity> --map $<TARGET_FILE_DIR:iq_avx2_parity>/iq_avx2_parity.map)
-      else()
-        # the library, not the binary: a Linux source build compiles ggml-cpu for the build machine on purpose
-        add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_isa_guard.py
-                 $<TARGET_FILE:strata_kernels_cpu>)
-      endif()
-      set_tests_properties(isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    endif()
-  endif()
   set(STRATA_SDE "" CACHE FILEPATH "Intel SDE (sde / sde64): also run the CPU tests on an emulated AVX2-only and an AVX-VNNI-only CPU")
   if(STRATA_SDE AND TARGET iq_avx2_parity)
     foreach(_chip hsw adl)

@@ -55,6 +55,10 @@
 // (STRATA_PF_FUSED_TQ=1: CUDA sm_80+, HIP gfx12) the trellis types' int8 codebook, the same table the decode kernels and the trellis MMQ tiles
 // read (tq.cuh's tq_lane_to_q8): the fused kernels take MMQ's int8 weight values exactly
 #include "../kernels/cuda/tq_lut_i8.cuh"
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_DECODE_ONLY)
+// STRATA_PF_MOE_FUSED_V2=1 (opt-in, Basalt a9e0d93's v2_kernel): IQ3_XXS gate/up + IQ4_NL down
+#include "moe_fused_v2.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2986,6 +2990,8 @@ struct DevInfo {
     int occ_kqp_q2k_gu = 1, occ_kqp_q2k_d = 1;
     int occ_kqp_q3k_gu = 1, occ_kqp_q3k_d = 1;
     int occ_kqp_q20_gu = 1;
+    bool v2 = false;    // STRATA_PF_MOE_FUSED_V2=1: the IQ3_XXS / IQ4_NL v2 kernels are set up and ready
+    int v2_occ = 0;     // their blocks per multiprocessor (0 when unavailable)
 #endif
 };
 std::mutex g_mu;
@@ -3169,6 +3175,41 @@ static int occ_blocks(bool w12, int type, bool gu) {
     return gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
 }
 #endif
+
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_DECODE_ONLY)
+// STRATA_PF_MOE_FUSED_V2=1 (opt-in, default off): Basalt's v2 fused prompt-expert kernels for IQ3_XXS gate/up
+// and IQ4_NL down.  A failed setup leaves d.v2_occ = 0 and every launch on native_kernel, byte for byte as before.
+template <int WT, bool GU> bool setup_v2(int& occ) {
+    using C = moe_v2::Plan<WT, GU, GU ? kMoeEmbd : kMoeFF, GU ? kMoeGuRows : kMoeEmbd>;
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, v2::v2_kernel<WT, GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (cudaFuncSetAttribute(v2::v2_kernel<WT, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::smem) != cudaSuccess)
+        return false;
+    int o = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, v2::v2_kernel<WT, GU>, moe_v2::kThreads, C::smem) !=
+            cudaSuccess || o < 1)
+        return false;
+    occ = std::min(occ, o);
+    return true;
+}
+// Per-device ring of atomic work-counter pairs (one for gate/up, one for down), past the grouping tables: 64 slots
+// let concurrent streams run v2 launches without sharing a counter, and group_bytes() stays unchanged.
+int* v2_counters() {
+    constexpr int kSlots = 64;
+    static int* slots[32] = {};
+    static std::atomic<int> next{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void) cudaGetLastError(); return nullptr; }
+    if (slots[dev] == nullptr) {
+        int* p = nullptr;
+        if (cudaMalloc(&p, (size_t) kSlots * 2 * sizeof(int)) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+        slots[dev] = p;
+    }
+    const int i = next.fetch_add(1, std::memory_order_relaxed) & (kSlots - 1);
+    return slots[dev] + 2 * i;
+}
+#endif
+
 const DevInfo& dev_info() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
@@ -3306,6 +3347,18 @@ const DevInfo& dev_info() {
     static const bool q2n = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q2N"); return v != nullptr && v[0] == '1'; }();
     if (int o2 = occ; q2n && d.ok && setup_one<T_Q2_0, true>(o2)) { d.q2n = true; occ = o2; }
     d.occ = d.ok ? occ : 1;
+#if !defined(STRATA_FUSED_DECODE_ONLY)
+    if (moe_v2::enabled() && d.ok) {
+        int occ2 = 1 << 20;
+        if (setup_v2<moe_v2::kTypeIQ3XXS, true>(occ2) && setup_v2<moe_v2::kTypeIQ4NL, false>(occ2)) {
+            d.v2 = true;
+            d.v2_occ = occ2;
+        } else {
+            std::fprintf(stderr, "strata: prompt experts: the v2 fused kernels do not run on this device; native_kernel stays\n");
+            cudaGetLastError();
+        }
+    }
+#endif
     if constexpr (kKqDownGeo) {
         int iq_occ = 1 << 20;
         if (d.ok && setup_one<T_IQ2_XXS, false>(iq_occ) && setup_one<T_IQ2_XS, false>(iq_occ) &&
@@ -4924,6 +4977,29 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH
         ck(cudaGetLastError(), "experts_native");
+        return;
+    }
+#endif
+#if !defined(STRATA_FUSED_DECODE_ONLY) && !defined(__HIP_PLATFORM_AMD__)
+    // STRATA_PF_MOE_FUSED_V2=1: v2 gate/up (IQ3_XXS) + down (IQ4_NL) on the same native pack, with an atomic work
+    // counter and raw cp.async weight units.  Off by default; when off this branch is never taken.  Ahead of the
+    // WideBatch dispatch so the opt-in also wins when STRATA_PF_FUSED_NT / _WS is enabled.
+    if (moe_v2::mode(moe_v2::enabled() && d.v2_occ > 0 && !g_rot_on && !g_dm16_want, g.gu_type, g.d_type) ==
+        moe_v2::Mode::kV2) {
+        using Cgu = moe_v2::Plan<moe_v2::kTypeIQ3XXS, true, kMoeEmbd, kMoeGuRows>;
+        using Cd = moe_v2::Plan<moe_v2::kTypeIQ4NL, false, kMoeFF, kMoeEmbd>;
+        moe_v2::report_launch_once();
+        const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+        const v2::Tables vtb{tb.cnt, tb.off, tb.fill, tb.ts, tb.tiles};
+        int* ctr = v2_counters();
+        ck(ctr != nullptr ? cudaSuccess : cudaErrorMemoryAllocation, "v2 counters");
+        ck(cudaMemsetAsync(ctr, 0, moe_v2::kCountersPerLaunch * sizeof(int), s), "v2 counters");
+        const unsigned gr = moe_v2::grid_for(tiles, Cgu::nfb, d.sms, d.v2_occ);
+        const unsigned gd = moe_v2::grid_for(tiles, Cd::nfb, d.sms, d.v2_occ);
+        v2::launch<moe_v2::kTypeIQ3XXS, true>(gr, b, g, vtb, xa, src, ha, nullptr, ctr, s);
+        v2::launch<moe_v2::kTypeIQ4NL, false>(gd, b, g, vtb, ha, src, nullptr, dm, ctr + 1, s);
+        dbg_sync(s, "v2 gate/up + down", b, g.gu_type, g.d_type, n, n_expert, 0, gd);
+        ck(cudaGetLastError(), "experts_native (v2)");
         return;
     }
 #endif

@@ -24,8 +24,7 @@ by Strata's models). `gguf/scripts/` is part of the package and is kept.
 
 `STRATA_GGUF_PY=<folder holding gguf/>` overrides the vendored package (kept as before).
 
-`python tools/check_vendored.py` verifies the list below (every file present with the listed hash, no file missing from the list); with
-`--upstream <llama.cpp tree at the pin>` it also compares each hash with the upstream file (`gguf/x.py` is `gguf-py/gguf/x.py`, see the table).
+The manifest below records each included file and its upstream SHA-256 (`gguf/x.py` maps to `gguf-py/gguf/x.py`, as shown in the table).
 
 <!-- vendored-files:begin -->
 ```

@@ -336,9 +336,22 @@ public:
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
     /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
     /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`.
+    /// The same call carries --layer-range's DIAGNOSTIC WINDOW (a single-GPU run holding [lb, le) of the model):
+    /// there `next` is null and the range is partial, which `init` accepts as the window (prefill/stage_window.hpp)
+    /// - its rows are consumed by the head on this stage, never handed on.
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
+
+    /// --layer-range's DIAGNOSTIC WINDOW, as its own signal: `set` is layer_range.set, which generate.cpp knows and
+    /// this file cannot recover from the range.  It must not be inferred from the arena's range
+    /// (NativeDense::layer_range): that range is also a layer split's first stage (0:split_at[0]) and is 0-based for a
+    /// window that starts at layer 0, so reading it as the flag refused 0:8 and only accepted 8:16 by luck.
+    /// A RUN-WIDE signal: a --serve run builds its own prompt path (the serve block's Prefill, not the generate-path
+    /// one), so generate.cpp sets it on every prompt path it may init - right after the range is parsed, on the shared
+    /// `sp` of the serve block, and on the generate-path `prefill` - and not only beside one `set_stage`.  Call before
+    /// `init`, beside `set_stage`.
+    void set_window(bool set) { stage_window_flag_ = set; }
 
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
@@ -461,6 +474,8 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    bool stage_window_flag_ = false;              ///< set_window: --layer-range is set (the window, not a split)
+    bool stage_window_ = false;                   ///< init: this stage is the --layer-range diagnostic window (no hand-off on either side)
     bool tap_block_ = false;
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
