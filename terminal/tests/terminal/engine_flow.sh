@@ -31,6 +31,10 @@ if [ -n "${TERMINAL_ARCHIVE:-}" ]; then
   ARCHIVE="$TERMINAL_ARCHIVE"          # built elsewhere from the same checkout (a box without PyPI access): the flow below runs from that archive
   echo "using the archive built beforehand: $ARCHIVE"
 else
+  if [ ! -f "$REPO/../tools/packaging/package_terminal.py" ]; then
+    echo "NOT RUN: tools/packaging/package_terminal.py is not included in this source release; pass TERMINAL_ARCHIVE=<path>"
+    exit 2
+  fi
   export STRATA_COMMIT="${STRATA_COMMIT:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null)}"   # a checkout copied without .git: pass STRATA_COMMIT
   ( cd "$REPO/.." && python3 tools/packaging/package_terminal.py --out "$W/pkg" --target linux-x86_64 ) > "$W/build.log" 2>&1 || { tail -20 "$W/build.log"; bad "package build"; exit 1; }
   ARCHIVE="$(ls "$W"/pkg/*.tar.gz | head -1)"

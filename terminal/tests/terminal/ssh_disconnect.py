@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A real ssh disconnect ends the server and its engine on a Linux box.
 
-    python tests/terminal/ssh_disconnect.py --host p2003ssh.claryel.space --src /data/split-life/src --python /data/venv/bin/python
+    python tests/terminal/ssh_disconnect.py --host <ssh-host> --src /data/split-life/src --python /data/venv/bin/python
 
 Runs from any machine with ssh: it starts `strata serve` on the box in an `ssh -tt` session (a pty, like an interactive
 login), kills the LOCAL ssh client (the connection drops, sshd hangs up the pty), and then checks on the box that the

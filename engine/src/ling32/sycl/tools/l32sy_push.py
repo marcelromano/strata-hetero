@@ -1,4 +1,5 @@
-"""Copies a worktree to p1006 (~/l32sy/w/<name>) and submits ONE jobq job there with the lock you choose (ltest.py always takes the 'test' lock, which other lanes hold for a long time).
+"""Copies a worktree to a remote SYCL test host (~/l32sy/w/<name>) and submits ONE jobq job there with the lock you choose.
+Configure L32SY_HOST (SSH target), L32SY_JOBQ (path to jobq.py), and optionally L32SY_TARGET (jobq target name, defaults to L32SY_HOST).
     python l32sy_push.py <worktree> <name> [--lock none|gpu] [--timeout 20m] -- "<command run inside the copy>"
 Build:  -- "bash engine/src/ling32/sycl/tools/l32sy_build.sh"                    (--lock none)
 Test:   -- "bash engine/src/ling32/sycl/tools/l32sy_build.sh build && bash engine/src/ling32/sycl/tools/l32sy_build.sh test 'kernel_test'" --lock gpu
@@ -8,8 +9,9 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-JOBQ = r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\jobq\jobq.py"
-HOST = "p1006ssh.claryel.space"
+JOBQ = os.environ.get("L32SY_JOBQ", "")
+HOST = os.environ.get("L32SY_HOST", "")
+TARGET = os.environ.get("L32SY_TARGET", "")
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "LogLevel=error"]
 
 
@@ -17,6 +19,9 @@ def main():
     argv = sys.argv[1:]
     if "--" not in argv or len(argv) < 4:
         sys.exit(__doc__)
+    if not JOBQ or not HOST:
+        sys.exit("set L32SY_HOST and L32SY_JOBQ before running l32sy_push.py")
+    target = TARGET or HOST
     i = argv.index("--")
     wt, name = argv[0], argv[1]
     opts = argv[2:i]
@@ -43,9 +48,9 @@ def main():
     tar.stdin.close()
     out = unpack.communicate()[0].decode("utf-8", "replace").strip()
     tar.wait()
-    print("push: %s (%d files sent) -> p1006:~/%s" % (out, len(keep), dest))
+    print("push: %s (%d files sent) -> %s:~/%s" % (out, len(keep), target, dest))
     job = "cd ~/%s && %s" % (dest, cmd)
-    r = subprocess.run([sys.executable, JOBQ, "submit", "p1006", "--name", name, "--timeout", timeout, "--lock", lock, "--", "bash -lc " + "'" + job.replace("'", "'\\''") + "'"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, JOBQ, "submit", target, "--name", name, "--timeout", timeout, "--lock", lock, "--", "bash -lc " + "'" + job.replace("'", "'\\''") + "'"], capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)
     return r.returncode

@@ -474,24 +474,24 @@ int main() {
         std::thread owner([&] {
             owner_res.store(plan.run_once([&] {
                 owner_entered.notify();
-                allow_owner_finish.wait("run_once operation-case-3 ready owner");
+                allow_owner_finish.wait("run_once P1#3 ready owner");
                 return true;
             }) ? 1 : 0);
             owner_done.notify();
         });
-        owner_entered.wait("run_once operation-case-3 ready owner entered");
+        owner_entered.wait("run_once P1#3 ready owner entered");
         std::thread joiner([&] {
             joiner_res.store(plan.run_once([&] { return false; }) ? 1 : 0);
             joiner_done.notify();
         });
-        hook.wait_arrived("run_once operation-case-3 joiner paused after capturing ready cycle");
+        hook.wait_arrived("run_once P1#3 joiner paused after capturing ready cycle");
         allow_owner_finish.notify();
-        owner_done.wait("run_once operation-case-3 ready owner completed");
+        owner_done.wait("run_once P1#3 ready owner completed");
         check(plan.reset(), "reset after owner ready while joiner paused");
         uint64_t g2 = 0;
         run_cycles_after_reset(plan, {false}, true, g2);
         hook.release();
-        joiner_done.wait("run_once operation-case-3 joiner completed without hanging (ready->warming)");
+        joiner_done.wait("run_once P1#3 joiner completed without hanging (ready->warming)");
         owner.join();
         joiner.join();
         check(owner_res.load() == 1 && joiner_res.load() == 1,
@@ -510,24 +510,24 @@ int main() {
         std::thread owner([&] {
             owner_res.store(plan.run_once([&] {
                 owner_entered.notify();
-                allow_owner_finish.wait("run_once operation-case-3 failed owner");
+                allow_owner_finish.wait("run_once P1#3 failed owner");
                 return false;
             }) ? 1 : 0);
             owner_done.notify();
         });
-        owner_entered.wait("run_once operation-case-3 failed owner entered");
+        owner_entered.wait("run_once P1#3 failed owner entered");
         std::thread joiner([&] {
             joiner_res.store(plan.run_once([&] { return true; }) ? 1 : 0);
             joiner_done.notify();
         });
-        hook.wait_arrived("run_once operation-case-3 joiner paused after capturing failed cycle");
+        hook.wait_arrived("run_once P1#3 joiner paused after capturing failed cycle");
         allow_owner_finish.notify();
-        owner_done.wait("run_once operation-case-3 failed owner completed");
+        owner_done.wait("run_once P1#3 failed owner completed");
         check(plan.reset(), "reset after owner failed while joiner paused");
         uint64_t g2 = 0;
         run_cycles_after_reset(plan, {true}, false, g2);
         hook.release();
-        joiner_done.wait("run_once operation-case-3 joiner completed without hanging (failed->new ready)");
+        joiner_done.wait("run_once P1#3 joiner completed without hanging (failed->new ready)");
         owner.join();
         joiner.join();
         check(owner_res.load() == 0 && joiner_res.load() == 0,
@@ -547,7 +547,7 @@ int main() {
             try {
                 plan.run_once([&]() -> bool {
                     owner_entered.notify();
-                    allow_throw.wait("run_once operation-case-3 throwing owner");
+                    allow_throw.wait("run_once P1#3 throwing owner");
                     throw std::runtime_error("boom");
                 });
             } catch (const std::runtime_error&) {
@@ -555,21 +555,21 @@ int main() {
             }
             owner_done.notify();
         });
-        owner_entered.wait("run_once operation-case-3 throwing owner entered");
+        owner_entered.wait("run_once P1#3 throwing owner entered");
         std::thread joiner([&] {
             joiner_res.store(plan.run_once([&] { return true; }) ? 1 : 0);
             joiner_done.notify();
         });
-        hook.wait_arrived("run_once operation-case-3 joiner paused after capturing throwing cycle");
+        hook.wait_arrived("run_once P1#3 joiner paused after capturing throwing cycle");
         allow_throw.notify();
-        owner_done.wait("run_once operation-case-3 throwing owner finished");
+        owner_done.wait("run_once P1#3 throwing owner finished");
         check(owner_threw.load() && plan.state() == PleWarmState::Failed,
               "throwing owner marked cycle failed and rethrew");
         check(plan.reset(), "reset after throwing owner while joiner paused");
         uint64_t g2 = 0;
         run_cycles_after_reset(plan, {true}, true, g2);
         hook.release();
-        joiner_done.wait("run_once operation-case-3 joiner completed without hanging (throw->warming)");
+        joiner_done.wait("run_once P1#3 joiner completed without hanging (throw->warming)");
         owner.join();
         joiner.join();
         check(joiner_res.load() == 0,

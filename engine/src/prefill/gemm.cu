@@ -109,7 +109,7 @@
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 
-// STRATA_MI50_DENSE_F16=1 (default OFF): opt-in Foperation6-in/Foperation6-out dense GEMM path on gfx906/MI50 only.
+// STRATA_MI50_DENSE_F16=1 (default OFF): opt-in FP16-in/FP16-out dense GEMM path on gfx906/MI50 only.
 // The switch is checked per call; the architecture decision is cached per device (a process may see
 // several cards).  Every other device (gfx1100 etc.) and every CUDA build keeps the old route.
 bool mi50_dense_f16_device_on() {
@@ -363,7 +363,7 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
 }
 // Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
 // Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
-// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.  The Foperation6
+// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.  The FP16
 // inputs are read as two bytes through unsigned char (valid representation access), never through an aliasing
 // __half* lvalue over the float buffer.
 // STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
@@ -2103,8 +2103,8 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
 #endif
 #if defined(__HIPCC__)
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
-    // STRATA_MI50_DENSE_F16=1 (default OFF, runtime gfx906 only): run the dense Foperation6 GEMM as Foperation6 in /
-    // Foperation6 out and widen the rows in place, replacing the default hipBLAS FP32-output route on the MI50.
+    // STRATA_MI50_DENSE_F16=1 (default OFF, runtime gfx906 only): run the dense FP16 GEMM as FP16 in /
+    // FP16 out and widen the rows in place, replacing the default hipBLAS FP32-output route on the MI50.
     // Any unsupported shape, beta != 0 or unaligned pointer falls through to the existing path below.
     if (beta == 0.0f && mi50_dense_f16_device_on() &&
         strata::prefill::mi50_dense_f16::shape_ok(T, N, K, ldy) &&
@@ -2112,7 +2112,7 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
         static std::atomic<bool> mi50_logged{false};
         if (!mi50_logged.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "prefill gemm: MI50 dense F16 path active on gfx906 "
-                                 "(STRATA_MI50_DENSE_F16=1; Foperation6 in/out, widened in place)\n");
+                                 "(STRATA_MI50_DENSE_F16=1; FP16 in/out, widened in place)\n");
         }
         f16_inplace(X, W, Y, T, N, K, ldy);
         return;

@@ -15,10 +15,11 @@ if str(TOOLS) not in sys.path:
 
 import ling32_tokenizer as L
 
-REAL = Path(os.environ.get("LING32_TOKENIZER_JSON") or r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\ling32\manifest\tokenizer.json")
+_REAL_ENV = os.environ.get("LING32_TOKENIZER_JSON", "")
+REAL = Path(_REAL_ENV) if _REAL_ENV else None
 TEMPLATE = Path(__file__).resolve().parents[1] / "tests" / "data" / "ling32" / "chat_template.jinja"
 
-needs_real = pytest.mark.skipif(not REAL.is_file(), reason="the real tokenizer.json of the SQ-96 file is not on this machine (LING32_TOKENIZER_JSON)")
+needs_real = pytest.mark.skipif(not (REAL and REAL.is_file()), reason="the real tokenizer.json of the SQ-96 file is not on this machine (LING32_TOKENIZER_JSON)")
 
 
 def small_tokenizer_json(norm=True, split=None):
@@ -141,7 +142,8 @@ def test_real_template_prompt_ids_equal_hf_and_end_with_the_generation_prompt(tm
             assert tok.encode(prompt, parse_special=True) == hf.encode(prompt, add_special_tokens=False).ids == codec.encode(prompt)
 
 
-VISION_PROMPTS = Path(os.environ.get("LING32_VISION_PROMPTS") or r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\ling32\vision\prompts")
+_VISION_ENV = os.environ.get("LING32_VISION_PROMPTS", "")
+VISION_PROMPTS = Path(_VISION_ENV) if _VISION_ENV else None
 PICTURE_QUESTIONS = {"circle": (1, "What color is the circle in this picture?"), "right": (1, "Which shape is on the right side of the picture, and what color is it?"),
                      "text": (1, "What does the large text at the top of this picture say?"), "two": (2, "Describe the two pictures in one sentence each."),
                      "triangle": (1, "Which shape is at the bottom of the picture and what color is it?")}
@@ -151,7 +153,7 @@ PICTURE_QUESTIONS = {"circle": (1, "What color is the circle in this picture?"),
 def test_picture_prompts_equal_the_ids_the_engine_was_gated_with(tmp_path):
     """The prompt serve sends for a picture question (the template's `<|vision_start|><|image_pad|><|vision_end|>`, ONE pad per picture, thinking off) is the id list L32-VISION's real-model
     serve test used (`vision/prompts/*.single.ids`, built by ling32_vision_prompt.py): the pad id is 157157 and the engine's expansion starts from exactly these."""
-    if not (VISION_PROMPTS / "circle.single.ids").is_file():
+    if not (VISION_PROMPTS and (VISION_PROMPTS / "circle.single.ids").is_file()):
         pytest.skip("L32-VISION's prompt ids are not on this machine (LING32_VISION_PROMPTS)")
     pytest.importorskip("tokenizers")                          # the codec below builds the Hugging Face tokenizer, as the two tests above do
     import strata_tokenizer as ST
