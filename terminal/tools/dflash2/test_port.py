@@ -1,23 +1,24 @@
 # A lab script, not a unit test: it needs the owner PC's work folder (the drafter's weights and config) and the reference model
 # file under phaseA-tests/ornith_tmp. pytest collects it as a module, so it says so and skips when they are not there.
 import os
+_WORK = os.environ.get("DFLASH2_WORK_DIR", "")
 _REF_MODEL = os.environ.get("DFLASH2_REF_MODEL", "")
-_LAB = (r"C:\dflash2-work", _REF_MODEL)
+_LAB = (_WORK, _REF_MODEL)
 if not all(p and os.path.exists(p) for p in _LAB):
     try:
         import pytest
-        pytest.skip("needs the DFlash2 lab files (set DFLASH2_REF_MODEL): " + " and ".join(p or "<unset>" for p in _LAB), allow_module_level=True)
+        pytest.skip("needs the DFlash2 lab files (set DFLASH2_WORK_DIR and DFLASH2_REF_MODEL): " + " and ".join(p or "<unset>" for p in _LAB), allow_module_level=True)
     except ImportError:
-        raise SystemExit("needs the DFlash2 lab files (set DFLASH2_REF_MODEL): " + " and ".join(p or "<unset>" for p in _LAB))
+        raise SystemExit("needs the DFlash2 lab files (set DFLASH2_WORK_DIR and DFLASH2_REF_MODEL): " + " and ".join(p or "<unset>" for p in _LAB))
 import sys, importlib.util, json, torch
-sys.path.insert(0, r"C:\dflash2-work")
+sys.path.insert(0, _WORK)
 import dflash2_ref as R
 torch.manual_seed(0)
 # the reference (z-lab) model on transformers 4.57
 spec = importlib.util.spec_from_file_location("ghm", _REF_MODEL)
 ghm = importlib.util.module_from_spec(spec); spec.loader.exec_module(ghm)
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
-cfgd = json.load(open(r"C:\dflash2-work\drafter_config.json"))
+cfgd = json.load(open(os.path.join(_WORK, "drafter_config.json")))
 c = Qwen3Config(**{k: v for k, v in cfgd.items() if k in ("hidden_size","intermediate_size","num_hidden_layers","num_attention_heads","num_key_value_heads","head_dim","vocab_size","rms_norm_eps","max_position_embeddings","attention_bias","sliding_window","layer_types","use_sliding_window","max_window_layers")})
 c.rope_theta = cfgd["rope_parameters"]["rope_theta"]
 c.dflash_config = cfgd["dflash_config"]
@@ -25,7 +26,7 @@ c.is_causal = False
 c.num_target_layers = 48
 m = ghm.DFlash2DraftModel(c)
 from safetensors.torch import load_file
-sd = load_file(r"C:\dflash2-work\drafter.safetensors")
+sd = load_file(os.path.join(_WORK, "drafter.safetensors"))
 sd = {(k + ".weight" if k.startswith("candidate_selector.") and k.endswith("codebook") else k): v for k, v in sd.items()}
 miss = m.load_state_dict(sd, strict=False); print("missing", miss.missing_keys[:5], "unexpected", miss.unexpected_keys[:5])
 m = m.float().eval()
@@ -33,7 +34,7 @@ m = m.float().eval()
 V = 248320; H = 2560
 embed = torch.randn(V, H) * 0.02
 head = torch.randn(V, H) * 0.02
-d = R.Drafter(r"C:\dflash2-work\drafter.safetensors", r"C:\dflash2-work\drafter_config.json", embed, head)
+d = R.Drafter(os.path.join(_WORK, "drafter.safetensors"), os.path.join(_WORK, "drafter_config.json"), embed, head)
 n = 300; b = 8; s = 250
 feats = torch.randn(n, 5 * H) * 2.0
 d.set_context(feats)
